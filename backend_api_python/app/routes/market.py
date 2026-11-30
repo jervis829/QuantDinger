@@ -9,6 +9,8 @@ import traceback
 from app.utils.logger import get_logger
 from app.utils.config_loader import load_addon_config
 from app.utils.auth import login_required
+from app.tenancy.decorators import tenant_required
+from app.tenancy.errors import TenantError
 from app.services.market.quotes import get_price_map, get_single_price
 from app.services.market.assets import (
     AssetResolutionError,
@@ -282,12 +284,15 @@ def asset_capabilities():
 
 @market_blp.route('/watchlist/get', methods=['GET'])
 @login_required
+@tenant_required()
 def get_watchlist():
     """Get watchlist for the current user."""
     try:
         _ensure_watchlist_table()
         rows = list_watchlist(g.user_id)
         return jsonify({'code': 1, 'msg': 'success', 'data': rows})
+    except TenantError as exc:
+        return jsonify({'code': 0, 'msg': exc.code, 'data': []}), exc.status_code
     except Exception as e:
         logger.error(f"get_watchlist failed: {str(e)}")
         logger.error(traceback.format_exc())
@@ -295,6 +300,7 @@ def get_watchlist():
 
 @market_blp.route('/watchlist/add', methods=['POST'])
 @login_required
+@tenant_required()
 def add_watchlist():
     """Add a symbol to watchlist for the current user."""
     try:
@@ -313,6 +319,7 @@ def add_watchlist():
 
 @market_blp.route('/watchlist/remove', methods=['POST'])
 @login_required
+@tenant_required()
 def remove_watchlist():
     """Remove a symbol from watchlist for the current user."""
     try:
@@ -332,6 +339,7 @@ def remove_watchlist():
 
 @market_blp.route('/watchlist/prices', methods=['GET'])
 @login_required
+@tenant_required()
 def get_watchlist_prices():
     """Get realtime prices for the current user's watchlist."""
     try:

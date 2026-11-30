@@ -53,6 +53,7 @@ celery_app.conf.update(
         "app.tasks.maintenance",
         "app.tasks.fundamental_sync",
         "app.tasks.reported_pnl",
+        "app.tasks.tenancy",
     ),
     task_routes={
         "quantdinger.tasks.fast_analysis": {"queue": "ai"},
@@ -66,6 +67,8 @@ celery_app.conf.update(
         "quantdinger.tasks.worker_heartbeat": {"queue": "maintenance"},
         "quantdinger.tasks.cleanup_runtime_metadata": {"queue": "maintenance"},
         "quantdinger.tasks.reconcile_reported_pnl": {"queue": "maintenance"},
+        "quantdinger.tasks.expire_tenant_invites": {"queue": "maintenance"},
+        "quantdinger.tasks.backfill_tenant_ownership": {"queue": "maintenance"},
     },
     beat_schedule={
         "fundamental-sync": {
@@ -95,6 +98,14 @@ celery_app.conf.update(
         "runtime-metadata-cleanup": {
             "task": "quantdinger.tasks.cleanup_runtime_metadata",
             "schedule": 86400.0,
+        },
+        "tenant-invite-expiry": {
+            "task": "quantdinger.tasks.expire_tenant_invites",
+            "schedule": 300.0,
+        },
+        "tenant-ownership-backfill": {
+            "task": "quantdinger.tasks.backfill_tenant_ownership",
+            "schedule": 3600.0,
         },
     },
 )

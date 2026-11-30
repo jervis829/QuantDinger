@@ -1,0 +1,222 @@
+# Tenant data ownership inventory
+
+Status: **v1, step 1-5 of the tenancy rollout** (QuantDinger 5.6.1).
+Scope: every durable table in `migrations/init.sql`, every human/agent API
+surface, and every background worker. This is the checklist the migration
+follows; update a row when its domain is migrated.
+
+## 1. Ownership model
+
+A row belongs to a **tenant** (`tenant_id`). The **user** (`user_id`) records
+who acted. Before tenancy every row was implicitly owned by a user; that is
+still true for personal tenants, which contain exactly one member.
+
+Four classes are used below:
+
+| Class | Meaning | Tenant column | Visibility |
+| --- | --- | --- | --- |
+| **D** | Domain data. Belongs to a tenant and may be shared with its members. | `tenant_id` (required for new rows) | Active members of the owning tenant |
+| **P** | Private per-account data. Never shared, even inside a team tenant. | `tenant_id` (kept equal to the owner's personal tenant) | The owning `user_id` only |
+| **G** | Global catalog / platform reference data. No owner. | none | Everyone (subject to market visibility) |
+| **S** | System runtime state: leases, heartbeats, inboxes, coordination. No owner. | none | Process roles only |
+
+Rules:
+
+1. Anything that is money, credentials, identity, or personal receipts is
+   **P**, not **D**. Sharing a broker credential with a team is not a default
+   we enable implicitly.
+2. Anything a team would reasonably open together (strategies, universes,
+   watchlists, research, backtests) is **D**.
+3. A **S** table must never be filtered by tenant; it is not user-facing.
+4. Adding a new table means adding a row here *and* classifying it.
+   Unclassified user data is treated as **P** until reviewed.
+
+## 2. Table inventory
+
+107 tables. Counts: 60 **D**, 24 **P**, 9 **G**, 14 **S**.
+
+| Table | Class | Current owner column |
+| --- | --- | --- |
+| `pending_orders` | D | user_id |
+| `qd_account_positions` | D | user_id |
+| `qd_ai_decisions` | D | user_id |
+| `qd_ai_strategy_decisions` | D | user_id |
+| `qd_ai_workspace_changes` | D | user_id |
+| `qd_ai_workspace_messages` | D | user_id |
+| `qd_ai_workspace_threads` | D | user_id |
+| `qd_analysis_memory` | D | user_id |
+| `qd_analysis_tasks` | D | user_id |
+| `qd_backtest_equity_points` | D | — |
+| `qd_backtest_runs` | D | user_id |
+| `qd_backtest_trades` | D | user_id |
+| `qd_execution_events` | D | user_id |
+| `qd_execution_fee_components` | D | — |
+| `qd_execution_fee_projections` | D | — |
+| `qd_execution_owner_projections` | D | owner_id |
+| `qd_factor_research_runs` | D | user_id |
+| `qd_grid_actor_events` | D | — |
+| `qd_grid_actor_state` | D | owner_id |
+| `qd_grid_cells` | D | — |
+| `qd_grid_resting_orders` | D | — |
+| `qd_indicator_code_versions` | D | user_id |
+| `qd_indicator_codes` | D | user_id |
+| `qd_indicator_signal_alerts` | D | user_id |
+| `qd_live_order_binding_identifiers` | D | — |
+| `qd_live_order_bindings` | D | user_id |
+| `qd_manual_positions` | D | user_id |
+| `qd_portfolio_rebalance_orders` | D | — |
+| `qd_portfolio_rebalance_plans` | D | user_id |
+| `qd_position_alerts` | D | user_id |
+| `qd_position_monitors` | D | user_id |
+| `qd_position_reservations` | D | user_id |
+| `qd_quick_trades` | D | user_id |
+| `qd_script_source_versions` | D | user_id |
+| `qd_script_sources` | D | user_id |
+| `qd_strategies_trading` | D | user_id |
+| `qd_strategy_broker_activities` | D | user_id |
+| `qd_strategy_commands` | D | user_id |
+| `qd_strategy_equity_snapshots` | D | user_id |
+| `qd_strategy_event_subscriptions` | D | — |
+| `qd_strategy_funding_fees` | D | user_id |
+| `qd_strategy_logs` | D | — |
+| `qd_strategy_notifications` | D | user_id |
+| `qd_strategy_order_batches` | D | user_id |
+| `qd_strategy_positions` | D | user_id |
+| `qd_strategy_review_reports` | D | user_id |
+| `qd_strategy_trades` | D | user_id |
+| `qd_strategy_virtual_accounts` | D | user_id |
+| `qd_strategy_virtual_orders` | D | user_id |
+| `qd_strategy_virtual_positions` | D | user_id |
+| `qd_strategy_virtual_trades` | D | user_id |
+| `qd_universe_members` | D | — |
+| `qd_universe_snapshots` | D | user_id |
+| `qd_universes` | D | user_id |
+| `qd_user_factor_versions` | D | user_id |
+| `qd_user_factors` | D | user_id |
+| `qd_watchlist` | D | user_id |
+| `strategy_order_fills` | D | — |
+| `strategy_order_intents` | D | — |
+| `strategy_runs` | D | user_id |
+| `qd_agent_audit` | P | user_id |
+| `qd_agent_jobs` | P | user_id |
+| `qd_agent_notional_reservations` | P | user_id |
+| `qd_agent_paper_orders` | P | user_id |
+| `qd_agent_tokens` | P | user_id |
+| `qd_credits_log` | P | user_id |
+| `qd_exchange_credentials` | P | user_id |
+| `qd_fundamental_sync_jobs` | P | user_id |
+| `qd_fundamental_sync_schedules` | P | user_id |
+| `qd_indicator_comments` | P | user_id |
+| `qd_indicator_purchases` | P | — |
+| `qd_membership_fulfillments` | P | user_id |
+| `qd_membership_orders` | P | user_id |
+| `qd_mfa_challenges` | P | user_id |
+| `qd_oauth_links` | P | user_id |
+| `qd_referral_reward_accounts` | P | user_id |
+| `qd_referral_reward_ledger` | P | user_id |
+| `qd_referral_withdrawals` | P | user_id |
+| `qd_script_templates` | P | — |
+| `qd_security_logs` | P | user_id |
+| `qd_stripe_orders` | P | user_id |
+| `qd_usdt_orders` | P | user_id |
+| `qd_user_client_sessions` | P | user_id |
+| `qd_user_mfa` | P | user_id |
+| `qd_advertisement_config` | G | — |
+| `qd_billing_plans` | G | — |
+| `qd_exchange_order_pnl` | G | — |
+| `qd_fundamental_snapshots` | G | — |
+| `qd_market_assets` | G | — |
+| `qd_market_symbol_aliases` | G | — |
+| `qd_market_symbols` | G | — |
+| `qd_market_sync_runs` | G | — |
+| `qd_users` | G | — |
+| `qd_agent_idempotency` | S | — |
+| `qd_event_inbox` | S | — |
+| `qd_execution_stream_health` | S | — |
+| `qd_fundamental_sync_items` | S | — |
+| `qd_login_attempts` | S | — |
+| `qd_oauth_states` | S | — |
+| `qd_process_leases` | S | owner_id |
+| `qd_strategy_runtime_leases` | S | owner_id |
+| `qd_strategy_shard_leases` | S | owner_id |
+| `qd_verification_codes` | S | — |
+| `qd_worker_heartbeats` | S | — |
+| `strategy_runtime_events` | S | — |
+| `strategy_runtime_locks` | S | — |
+| `strategy_runtime_state` | S | — |
+
+### Migration order (dependency-safe)
+
+Banking-shaped domains go last because a mistake there moves money.
+
+1. **watchlist, universes, universe_snapshots** - lowest risk, already
+   user-scoped, no exchange side effects. **Migrated in this change.**
+2. **indicators, AI workspace, script sources** - authored content.
+3. **strategies, script sources/versions, strategy logs/notifications** - the
+   runtime reads these; requires the worker checklist in section 4.
+4. **backtests, factor research, universes/research artifacts** - read-mostly.
+5. **portfolio, positions, alerts, rebalance** - read-heavy, order-adjacent.
+6. **`P` domains** (credentials, billing, referrals, MFA, agent tokens) -
+   tenant column for reporting only; access stays user-scoped.
+7. **`S` domains** - never tenant-scoped; only audited for accidental `user_id`
+   leakage into responses.
+
+## 3. API surface inventory
+
+| Surface | Routes | Tenant handling |
+| --- | --- | --- |
+| `/api/tenants/*` | list/create tenants, members, roles, ownership transfer, invites | **New.** All handlers resolve membership in the service layer. |
+| `/api/market/watchlist/*` | get, add, remove, prices | **Migrated.** `@tenant_required()` + tenant predicate in `watchlist.py`. |
+| `/api/universes/*` | CRUD, clone, members, snapshot | **Migrated.** tenant predicate; system universes remain global. |
+| `/api/agent/v1/research/*` | universes, watchlist | **Migrated.** Agent acts in the owner's personal tenant. |
+| `/api/indicators/*`, `/api/ai/*` | indicator IDE, AI workspace | Pending (step 2) |
+| `/api/strategy*`, `/api/bots/*` | runtime control, orders | Pending (step 3) |
+| `/api/backtest/*`, `/api/factors/*` | research jobs | Pending (step 4) |
+| `/api/portfolio/*`, `/api/account/*`, broker adapters | positions, orders | Pending (step 5) |
+| `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | Pending (step 6, **P** semantics) |
+| `/api/admin/*`, `/api/users/*` | platform admin | **Not tenant-scoped by design.** Platform role != tenant membership. |
+
+Every migrated handler carries `@login_required` then `@tenant_required()`.
+Order matters: the tenant context depends on `g.user_id`, which only
+`login_required` establishes.
+
+## 4. Worker inventory
+
+A worker must scope a unit of work explicitly; there is no HTTP request to
+supply a tenant. Background work uses `bind_tenant_context(...)` and never
+"the first tenant it finds".
+
+| Worker | Reads/writes | Tenant plan |
+| --- | --- | --- |
+| `trading-worker` (runtimes, reconciliation) | D: strategies, positions, orders | Iterate per strategy; bind the strategy's `tenant_id`. Step 3. |
+| `strategy-dispatcher-worker` | D: shards, universes | Bind tenant from the shard payload. Step 3. |
+| `strategy-evaluator-worker` | S: leases, inbox; D: strategies | Leases stay global (**S**); business reads bind tenant. Step 3. |
+| `kafka-audit-worker` | S: events | No tenant filtering; validate `tenant_id` presence in event contracts. |
+| `scheduler-worker` | D: portfolio, deployment, payments | Bind tenant per schedule row. Step 5. |
+| `celery-worker`: backtest/factor jobs | D: runs, artifacts | Bind the submitter's tenant at execution start. Step 4. |
+| `celery-worker`: `quantdinger.tasks.expire_tenant_invites` | D: invites | **New.** Global sweep; writes only status transitions. |
+| `celery-worker`: `quantdinger.tasks.backfill_tenant_ownership` | D/P: attribution | **New.** Batched, `SKIP LOCKED`, idempotent. |
+| `portfolio-monitor` | D/P: positions, alerts, watchlist | Watchlist reads already tenant-scoped. Positions in step 5. |
+| `grid-fill-poller` | D: grid orders | Bind from the strategy owner. Step 3. |
+| `migration` | schema | Applies tenancy components in order (orgs, then scoping). |
+
+Guard for every worker: **if a job row has no resolvable tenant, the job fails
+with `tenant.context_required` rather than running unscoped.** Queue the
+failure for audit; do not silently skip.
+
+## 5. Attribution rules for legacy rows
+
+| Situation | Rule |
+| --- | --- |
+| Row has `tenant_id` | Authoritative; visible to that tenant's active members. |
+| Row has `tenant_id IS NULL` and a `user_id` | Visible and writable only by that `user_id` (their personal tenant). Attributed lazily on next write, or by the backfill task. |
+| Row has `tenant_id IS NULL` and no owner | **G** or **S** by definition; must not be reachable through a tenant-scoped query. |
+| Team tenant deleted | Archived, not dropped; memberships stop resolving, so access ends. |
+| User leaves a team | Membership row deleted; their `user_id`-owned legacy rows stay with them, shared rows stay with the tenant. |
+
+## 6. Verification hooks
+
+- Unit/route tests: `tests/test_tenancy_context.py`, `tests/test_tenant_isolation.py`.
+- Schema invariants: `tests/test_tenancy_schema.py` (migration text + DDL review).
+- Release gate: `tests/release_gate/` runs the isolation suite against the
+  candidate image.

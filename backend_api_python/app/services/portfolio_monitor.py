@@ -1434,15 +1434,21 @@ def run_single_monitor(
             # Rule 4: symbol deleted from watchlist, skip.
             still_in_watchlist = False
             try:
+                # Workers have no request context: resolve the monitor owner's
+                # personal tenant explicitly rather than trusting user_id alone.
+                from app.services.tenant_service import ensure_personal_tenant
+
+                monitor_tenant_id = ensure_personal_tenant(int(monitor_user_id))
                 with get_db_connection() as db:
                     cur = db.cursor()
                     wl_sql = """
                         SELECT 1
                         FROM qd_watchlist w
                         JOIN qd_market_assets a ON a.id = w.asset_id
-                        WHERE w.user_id = ? AND UPPER(a.symbol) = ?
+                        WHERE (w.tenant_id = ? OR (w.tenant_id IS NULL AND w.user_id = ?))
+                          AND UPPER(a.symbol) = ?
                     """
-                    wl_args: list = [monitor_user_id, target_sym]
+                    wl_args: list = [monitor_tenant_id, monitor_user_id, target_sym]
                     if target_mkt:
                         wl_sql += " AND a.market = ?"
                         wl_args.append(target_mkt)

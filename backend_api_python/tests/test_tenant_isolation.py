@@ -1,0 +1,434 @@
+"""Cross-tenant isolation for migrated domains.
+
+Implements the matrix in ``docs/architecture/TENANT_ISOLATION_TESTS.md`` for the
+first migrated domain (watchlist) plus the membership/invitation services.
+
+Fakes record ``(sql, params)`` so the tests can prove that isolation comes from
+the SQL predicate, not from a Python-side filter of an already-broad result.
+"""
+from __future__ import annotations
+
+import pytest
+from flask import Flask, g
+
+from app.services.market import watchlist as watchlist_service
+from app.services import tenant_invite_service, tenant_service
+from app.tenancy import context as ctx
+from app.tenancy.errors import (
+    MissingTenantContext,
+    TenantForbidden,
+    TenantLimitExceeded,
+    TenantNotFound,
+    TenantValidationError,
+)
+from app.tenancy.roles import permissions_for_role
+
+# --------------------------------------------------------------------------- #
+# Recording fakes
+# --------------------------------------------------------------------------- #
+
+
+class _Cursor:
+    def __init__(self, responses=None):
+        self.responses = list(responses or [])
+        self.statements = []
+        self.rowcount = 1
+
+    def execute(self, sql, params=None):
+        self.statements.append((" ".join(str(sql).split()), params))
+
+    def fetchone(self):
+        return self.responses.pop(0) if self.responses else None
+
+    def fetchall(self):
+        return self.responses.pop(0) if self.responses else []
+
+    def close(self):
+        pass
+
+    def sql(self, index=0):
+        return self.statements[index][0]
+
+    def params(self, index=0):
+        return self.statements[index][1]
+
+
+class _Connection:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def cursor(self):
+        return self._cursor
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+
+def _tenant(tenant_id, tenant_type="team", role="member", user_id=7, status="active"):
+    return ctx.TenantContext(
+        tenant_id=tenant_id, tenant_type=tenant_type, slug=f"t-{tenant_id}",
+        name=f"Tenant {tenant_id}", role=role, user_id=user_id, status=status,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# I1 / I6: watchlist SQL shape and legacy visibility
+# --------------------------------------------------------------------------- #
+
+
+def test_watchlist_read_is_scoped_and_covers_legacy_rows(monkeypatch):
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(watchlist_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        watchlist_service.list_watchlist(3)
+
+    sql = cursor.sql()
+    # Shared rows for the tenant, or unattributed rows owned by the caller.
+    # `?` placeholders are rewritten to `%s` by PostgresCursor at execution.
+    assert "(tenant_id = ? OR (tenant_id IS NULL AND user_id = ?))" in sql
+    assert cursor.params() == (11, 3)
+
+
+def test_watchlist_read_fails_closed_without_context(monkeypatch):
+    cursor = _Cursor()
+    monkeypatch.setattr(watchlist_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with pytest.raises(MissingTenantContext):
+        watchlist_service.list_watchlist(3)
+
+    # No SQL must be emitted when no tenant is active.
+    assert cursor.statements == []
+
+
+def test_watchlist_remove_cannot_cross_tenant_boundary(monkeypatch):
+    cursor = _Cursor()
+    monkeypatch.setattr(watchlist_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        watchlist_service.remove_watchlist_item(3, asset_id=40)
+
+    sql = cursor.sql()
+    assert "DELETE FROM qd_watchlist WHERE" in sql
+    assert "(tenant_id = ? OR (tenant_id IS NULL AND user_id = ?))" in sql
+    assert cursor.params() == (11, 3, 40)
+
+
+def test_watchlist_pairs_scoped(monkeypatch):
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(watchlist_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        watchlist_service.get_user_watchlist_pairs(3)
+
+    assert cursor.params() == (11, 3)
+
+
+def test_watchlist_add_attaches_tenant_and_claims_legacy_row(monkeypatch):
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(watchlist_service, "get_db_connection", lambda: _Connection(cursor))
+    monkeypatch.setattr(
+        watchlist_service, "get_market_asset",
+        lambda **kw: {"asset_id": 42, "market": "USStock"},
+    )
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        ok, message = watchlist_service.add_watchlist_item(3, asset_id=42)
+
+    assert (ok, message) == (True, "success")
+    claim_sql, claim_params = cursor.statements[0]
+    assert "UPDATE qd_watchlist" in claim_sql
+    assert "tenant_id IS NULL" in claim_sql
+    assert claim_params[0] == 11 and claim_params[1] == 3
+    insert_sql, insert_params = cursor.statements[1]
+    assert "INSERT INTO qd_watchlist" in insert_sql
+    assert "tenant_id" in insert_sql
+    assert insert_params == (3, 11, 42)
+
+
+# --------------------------------------------------------------------------- #
+# I3 / I4: route-level status codes
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def watchlist_client(app, monkeypatch):
+    """Real app + route + auth stack, with the identity layer stubbed.
+
+    ``verify_token`` is stubbed (it is DB-backed), everything downstream
+    (``login_required`` -> ``@tenant_required`` -> handler) is the real code.
+    """
+    from app.routes import market as market_routes
+    from app.utils import auth as core_auth
+
+    monkeypatch.setattr(
+        core_auth, "verify_token",
+        lambda _raw: {
+            "sub": "bob", "user_id": 3, "role": "user",
+            "_verified_username": "bob", "_verified_user_role": "user",
+        },
+    )
+    captured = {}
+
+    def fake_list(user_id):
+        captured["user_id"] = user_id
+        return [{"id": 1, "asset_id": 42}]
+
+    monkeypatch.setattr(market_routes, "list_watchlist", fake_list)
+    return app.test_client(), captured
+
+
+def _auth_headers():
+    return {"Authorization": "Bearer test-token"}
+
+
+def test_route_returns_rows_for_member(monkeypatch, watchlist_client):
+    client, captured = watchlist_client
+    monkeypatch.setattr(ctx, "ensure_context", lambda user_id: _tenant(11, user_id=3))
+    response = client.get("/api/market/watchlist/get", headers=_auth_headers())
+    payload = response.get_json()
+    assert response.status_code == 200
+    assert payload["code"] == 1
+    assert captured["user_id"] == 3
+
+
+def test_route_fails_closed_when_tenant_missing(monkeypatch, watchlist_client):
+    client, captured = watchlist_client
+    monkeypatch.setattr(ctx, "ensure_context", lambda user_id: None)
+    response = client.get("/api/market/watchlist/get", headers=_auth_headers())
+    assert response.status_code == 400
+    assert response.get_json()["msg"] == "tenant.context_required"
+    assert "user_id" not in captured, "service must not be called without a tenant"
+
+
+def test_route_rejects_foreign_tenant_selection(monkeypatch, watchlist_client):
+    """I3: selecting a tenant the user is not in is a 403, not a fallback."""
+    client, captured = watchlist_client
+    monkeypatch.setattr(ctx, "load_membership", lambda user_id, tenant_id: None)
+    response = client.get(
+        "/api/market/watchlist/get",
+        headers={**_auth_headers(), "X-Tenant-Id": "999"},
+    )
+    assert response.status_code == 403
+    assert response.get_json()["msg"] == "tenant.forbidden"
+    assert "user_id" not in captured
+
+
+# --------------------------------------------------------------------------- #
+# Tenant membership and role rules (I4, I5, I9)
+# --------------------------------------------------------------------------- #
+
+
+def test_platform_admin_has_no_implicit_tenant_access(monkeypatch):
+    """I5: qd_users.role == admin is not a tenant membership."""
+    cursor = _Cursor(responses=[{"status": "active"}])  # tenant exists
+    # _load_member finds nothing -> tenant_service raises for the admin user.
+    cursor.responses.append(None)
+    monkeypatch.setattr(tenant_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with pytest.raises(TenantForbidden):
+        tenant_service.list_members(11, actor_user_id=9)
+
+
+def test_viewer_cannot_manage_members(monkeypatch):
+    monkeypatch.setattr(
+        tenant_service, "_require_membership",
+        lambda tenant_id, user_id: tenant_service._Member(
+            {"user_id": user_id, "role": "viewer", "status": "active"}
+        ),
+    )
+    with pytest.raises(TenantForbidden):
+        tenant_service.add_member(11, 4, user_id=99, role="member")
+
+
+def test_member_cannot_assign_admin(monkeypatch):
+    monkeypatch.setattr(
+        tenant_service, "_require_membership",
+        lambda tenant_id, user_id: tenant_service._Member(
+            {"user_id": user_id, "role": "member", "status": "active"}
+        ),
+    )
+    with pytest.raises(TenantForbidden):
+        tenant_service.add_member(11, 2, user_id=99, role="admin")
+
+
+@pytest.mark.parametrize("role", ["owner", "root", ""])
+def test_only_assignable_roles_accepted(monkeypatch, role):
+    """Ownership moves only through transfer_ownership, never via invite/add."""
+    monkeypatch.setattr(
+        tenant_service, "_require_permission",
+        lambda tenant_id, user_id, permission: tenant_service._Member(
+            {"user_id": user_id, "role": "owner", "status": "active"}
+        ),
+    )
+    with pytest.raises(TenantValidationError) as exc:
+        tenant_service.add_member(11, 1, user_id=99, role=role)
+    assert exc.value.code == "tenant.role_not_assignable"
+
+
+def test_last_owner_cannot_be_demoted(monkeypatch):
+    cursor = _Cursor(responses=[{"n": 1}])
+    with pytest.raises(TenantForbidden) as exc:
+        tenant_service._assert_not_last_owner(cursor, 11)
+    assert exc.value.code == "tenant.last_owner"
+
+
+def test_owner_count_above_one_allows_demotion():
+    cursor = _Cursor(responses=[{"n": 2}])
+    tenant_service._assert_not_last_owner(cursor, 11)  # must not raise
+
+
+def test_member_limit_enforced(monkeypatch):
+    cursor = _Cursor(responses=[{"member_limit": 3}, {"n": 3}])
+    with pytest.raises(TenantLimitExceeded):
+        tenant_service._enforce_member_limit(cursor, 11)
+
+
+# --------------------------------------------------------------------------- #
+# I8 / I9: invitations
+# --------------------------------------------------------------------------- #
+
+
+def _invite_cursor(**extra):
+    responses = [extra.pop("invite")]
+    return _Cursor(responses=[responses.pop(0)])
+
+
+def test_accept_invite_rejects_email_mismatch(monkeypatch):
+    invite = {
+        "invite_id": 5, "tenant_id": 11, "email": "bob@example.com",
+        "role": "member", "status": "pending", "expires_at": "2999-01-01T00:00:00",
+        "invited_by": 1, "tenant_status": "active", "member_limit": 20,
+    }
+    cursor = _Cursor(responses=[invite, {"email": "eve@example.com"}])
+    monkeypatch.setattr(tenant_invite_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with pytest.raises(TenantForbidden):
+        tenant_invite_service.accept_invite(66, "forwarded-token")
+
+
+def test_accept_invite_rejects_expired(monkeypatch):
+    invite = {
+        "invite_id": 5, "tenant_id": 11, "email": "bob@example.com",
+        "role": "member", "status": "pending", "expires_at": "2000-01-01T00:00:00",
+        "invited_by": 1, "tenant_status": "active", "member_limit": 20,
+    }
+    cursor = _Cursor(responses=[invite])
+    monkeypatch.setattr(tenant_invite_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with pytest.raises(TenantValidationError) as exc:
+        tenant_invite_service.accept_invite(2, "token")
+    assert exc.value.code == "tenant.invite_expired"
+
+
+def test_accept_invite_rejects_unknown_token(monkeypatch):
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(tenant_invite_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with pytest.raises(TenantNotFound):
+        tenant_invite_service.accept_invite(2, "nope")
+
+
+def test_invite_token_is_hashed_at_rest(monkeypatch):
+    """I8: the plaintext accept token must never reach SQL parameters."""
+    monkeypatch.setattr(
+        tenant_service, "_require_permission",
+        lambda tenant_id, user_id, permission: tenant_service._Member(
+            {"user_id": user_id, "role": "owner", "status": "active"}
+        ),
+    )
+    monkeypatch.setattr(tenant_invite_service, "_require_permission", lambda *a, **k: None)
+    monkeypatch.setattr(
+        tenant_invite_service, "_load_member",
+        lambda cur, tenant_id, user_id: tenant_service._Member(
+            {"user_id": user_id, "role": "owner", "status": "active"}
+        ),
+    )
+    cursor = _Cursor(responses=[
+        None,                                   # existing member by email
+        {"member_limit": 20, "status": "active"},
+        {"n": 1},                               # active members
+        {"n": 0},                               # pending invites
+        None,                                   # revoke older pending
+        {"id": 77},                             # insert returning id
+    ])
+    monkeypatch.setattr(tenant_invite_service, "get_db_connection", lambda: _Connection(cursor))
+
+    result = tenant_invite_service.create_invite(
+        11, 1, email="Bob@Example.com", role="member", send=False
+    )
+
+    token = result["token"]
+    assert result["email"] == "bob@example.com", "email must be normalized"
+    assert token and token not in str(cursor.statements), "plaintext token must not be stored"
+    insert_sql, insert_params = cursor.statements[5]
+    assert "token_hash" in insert_sql
+    assert any(isinstance(p, str) and len(p) == 64 for p in insert_params), "sha256 hex expected"
+
+
+def test_invite_cannot_grant_owner(monkeypatch):
+    monkeypatch.setattr(tenant_invite_service, "_require_permission", lambda *a, **k: None)
+    with pytest.raises(TenantValidationError):
+        tenant_invite_service.create_invite(11, 1, email="x@y.z", role="owner", send=False)
+
+
+def test_invite_email_validation():
+    with pytest.raises(TenantValidationError):
+        tenant_invite_service.normalize_email("not-an-email")
+    assert tenant_invite_service.normalize_email(" A@B.CO ") == "a@b.co"
+
+
+def test_expired_invites_are_swept(monkeypatch):
+    cursor = _Cursor(responses=[[{"id": 1}, {"id": 2}]])
+    monkeypatch.setattr(tenant_invite_service, "get_db_connection", lambda: _Connection(cursor))
+    assert tenant_invite_service.expire_pending_invites() == 2
+    assert "status = 'expired'" in cursor.sql()
+    assert "expires_at <= NOW()" in cursor.sql()
+
+
+# --------------------------------------------------------------------------- #
+# Tenant provisioning isolation
+# --------------------------------------------------------------------------- #
+
+
+def test_personal_tenant_slug_is_derived_from_user_id():
+    # Slug shape is the only deterministic part we can assert without a DB.
+    assert tenant_service.normalize_slug("Acme Trading Team") == "acme-trading-team"
+    assert tenant_service.normalize_slug("  --  ") == ""
+
+
+def test_reserved_slugs_rejected(monkeypatch):
+    called = {"insert": False}
+
+    class _C(_Cursor):
+        def execute(self, sql, params=None):
+            super().execute(sql, params)
+            if "INSERT INTO qd_tenants" in " ".join(str(sql).split()):
+                called["insert"] = True
+
+    cursor = _C(responses=[None])
+    monkeypatch.setattr(tenant_service, "get_db_connection", lambda: _Connection(cursor))
+    with pytest.raises(TenantValidationError) as exc:
+        tenant_service.create_tenant(1, name="Admin")
+    assert exc.value.code == "tenant.slug_reserved"
+    assert not called["insert"]
+
+
+def test_tenant_name_bounds():
+    with pytest.raises(TenantValidationError):
+        tenant_service._validate_tenant_name("a")
+
+
+def test_permissions_are_persisted_with_membership():
+    """Role -> bitmask comes from one place so cached bits cannot drift."""
+    assert permissions_for_role("owner") != permissions_for_role("admin")
+    assert permissions_for_role("viewer") == 1

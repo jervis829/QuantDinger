@@ -648,6 +648,17 @@ def agent_required(scope: str = SCOPE_R):
 
             g.agent_token = row
             g.agent_user_id = int(row["user_id"])
+            # Agent calls act inside the token owner's tenant. The token is a
+            # capability of that user; it never widens access to another
+            # organization the user is not a member of. Resolution is advisory
+            # here so a token keeps working during provisioning; tenant-scoped
+            # service calls still fail closed on a missing context.
+            try:
+                from app.tenancy.context import ensure_context
+
+                ensure_context(int(row["user_id"]))
+            except Exception as exc:  # noqa: BLE001 - never break auth on tenancy
+                logger.debug("agent tenant context resolution skipped: %s", type(exc).__name__)
             idempotency_key = (request.headers.get("Idempotency-Key") or "").strip()
             needs_idempotency = request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and scope in {
                 SCOPE_W, SCOPE_B, SCOPE_N, SCOPE_T,
