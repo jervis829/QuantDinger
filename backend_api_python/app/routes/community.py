@@ -11,6 +11,7 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 from app.services.community_service import get_community_service
@@ -172,6 +173,7 @@ def check_strategy_compatibility(indicator_id: int):
 
 @community_blp.route("/indicators/<int:indicator_id>/adapt", methods=["POST"])
 @login_required
+@tenant_required()
 def adapt_marketplace_strategy(indicator_id: int):
     payload = request.get_json(silent=True) or {}
     ok, msg, data = get_community_service().adapt_marketplace_strategy(
@@ -188,6 +190,7 @@ def adapt_marketplace_strategy(indicator_id: int):
 
 @community_blp.route("/indicators/<int:indicator_id>/purchase", methods=["POST"])
 @login_required
+@tenant_required()
 def purchase_indicator(indicator_id: int):
     """
     Purchase a marketplace indicator.
@@ -217,6 +220,7 @@ def purchase_indicator(indicator_id: int):
 
 @community_blp.route("/indicators/<int:indicator_id>/sync", methods=["POST"])
 @login_required
+@tenant_required()
 def sync_purchased_indicator(indicator_id: int):
     """
     Sync latest code for a purchased indicator.

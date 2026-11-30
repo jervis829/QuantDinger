@@ -162,6 +162,79 @@ CREATE TABLE qd_script_source_versions (
     created_at TIMESTAMP DEFAULT NOW()
 );
 
+CREATE TABLE qd_strategies_trading (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_name VARCHAR(255) NOT NULL,
+    strategy_type VARCHAR(50) DEFAULT 'StrategyV2',
+    execution_mode VARCHAR(20) NOT NULL DEFAULT 'signal',
+    status VARCHAR(20) DEFAULT 'stopped',
+    symbol VARCHAR(50),
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_strategy_commands (
+    id BIGSERIAL PRIMARY KEY,
+    strategy_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 0,
+    command_type VARCHAR(24) NOT NULL,
+    status VARCHAR(24) NOT NULL DEFAULT 'pending',
+    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_strategy_equity_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER NOT NULL REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    equity DECIMAL(24,8) NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_strategy_notifications (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    title VARCHAR(255) DEFAULT ''
+);
+CREATE TABLE qd_strategy_review_reports (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    lookback_days INTEGER NOT NULL DEFAULT 30,
+    summary TEXT DEFAULT ''
+);
+CREATE TABLE qd_strategy_logs (
+    id SERIAL PRIMARY KEY,
+    strategy_id INTEGER NOT NULL REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    level VARCHAR(20) DEFAULT 'info',
+    message TEXT NOT NULL,
+    timestamp TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_strategy_trades (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    symbol VARCHAR(50),
+    type VARCHAR(30),
+    price DECIMAL(20,8)
+);
+CREATE TABLE qd_strategy_positions (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER REFERENCES qd_strategies_trading(id) ON DELETE CASCADE,
+    symbol VARCHAR(50),
+    side VARCHAR(10),
+    size DECIMAL(20,8)
+);
+CREATE TABLE qd_strategy_order_batches (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    strategy_id INTEGER NOT NULL,
+    strategy_run_id INTEGER NOT NULL,
+    group_id VARCHAR(128) NOT NULL,
+    execution_mode VARCHAR(16) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
 -- Fixtures: alice=1, bob=2, carol=3, dave=4, platform admin=9
 INSERT INTO qd_users (username, password_hash, email, role) VALUES
     ('alice', 'x', 'alice@example.com', 'user'),
@@ -188,6 +261,14 @@ INSERT INTO qd_script_sources (user_id, name, code, source_marketplace_indicator
     VALUES (1, 'bought-strat', 'secret', 2);
 INSERT INTO qd_ai_workspace_threads (user_id, asset_type, asset_id, title)
     VALUES (1, 'indicator', 1, 'alice notes');
+-- Legacy strategies: alice and bob each own one, written before tenants.
+INSERT INTO qd_strategies_trading (user_id, strategy_name, status) VALUES
+    (1, 'alice-bot', 'stopped'),
+    (2, 'bob-bot',   'stopped');
+INSERT INTO qd_strategy_logs (strategy_id, message)
+    SELECT id, 'backfilled history' FROM qd_strategies_trading;
+INSERT INTO qd_strategy_equity_snapshots (user_id, strategy_id, equity)
+    SELECT user_id, id, 1000 FROM qd_strategies_trading;
 """
 
 TENANT_SQL = """
@@ -233,6 +314,7 @@ def main() -> int:
             "20261130_tenant_organizations.sql",
             "20261130_tenant_resource_scoping.sql",
             "20261130_tenant_authoring_scoping.sql",
+            "20261130_tenant_strategy_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
             _ok(f"applied {name}")
@@ -241,6 +323,7 @@ def main() -> int:
             "20261130_tenant_organizations.sql",
             "20261130_tenant_resource_scoping.sql",
             "20261130_tenant_authoring_scoping.sql",
+            "20261130_tenant_strategy_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
         _ok("all migrations are re-runnable")
@@ -397,7 +480,79 @@ def main() -> int:
             _fail("AI workspace threads leaked to a teammate")
         _ok("AI workspace notes stay per-user inside a team")
 
-        print("8. attribution report")
+        print("8. strategies and their history")
+        cur.execute("SELECT id FROM qd_strategies_trading WHERE strategy_name = 'alice-bot'")
+        alice_bot = cur.fetchone()["id"]
+        cur.execute("SELECT id FROM qd_strategies_trading WHERE strategy_name = 'bob-bot'")
+        bob_bot = cur.fetchone()["id"]
+        cur.execute(
+            "SELECT tenant_id FROM qd_strategies_trading WHERE id IN (%s, %s) ORDER BY id",
+            (alice_bot, bob_bot),
+        )
+        attributed = [r["tenant_id"] for r in cur.fetchall()]
+        if any(t is None for t in attributed):
+            _fail(f"legacy strategies left unattributed: {attributed}")
+        if attributed[0] == attributed[1]:
+            _fail("legacy strategies of two users were attributed to one tenant")
+        _ok("legacy strategies attributed to their owners' personal tenants")
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_strategy_logs WHERE tenant_id IS NULL"
+        )
+        if cur.fetchone()["n"] != 0:
+            _fail("strategy logs left unattributed")
+        _ok("strategy history followed the strategy")
+        # Re-home alice's bot into the team: history must follow, bob must not
+        # inherit access to it just because he is a member.
+        cur.execute("UPDATE qd_strategies_trading SET tenant_id = %s WHERE id = %s", (team, alice_bot))
+        cur.execute(
+            (MIGRATIONS / "20261130_tenant_strategy_scoping.sql").read_text(encoding="utf-8")
+        )
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_strategy_logs WHERE strategy_id = %s AND tenant_id = %s",
+            (alice_bot, team),
+        )
+        if cur.fetchone()["n"] < 1:
+            _fail("history did not follow the strategy into the team")
+        _ok("history followed the strategy into the team")
+        cur.execute(
+            """
+            SELECT s.strategy_name FROM qd_strategies_trading s
+            WHERE (s.tenant_id = %(tenant)s OR (s.tenant_id IS NULL AND s.user_id = %(user)s))
+            """,
+            {"tenant": team, "user": 2},
+        )
+        names = {r["strategy_name"] for r in cur.fetchall()}
+        if names != {"alice-bot"}:
+            _fail(f"shared strategy list is wrong: {names}")
+        _ok("acting in the team shows the shared strategy only, not bob's private one")
+        cur.execute(
+            "SELECT id FROM qd_tenants WHERE tenant_type = 'personal'"
+            " AND billing_owner_user_id = 2"
+        )
+        bob_personal = cur.fetchone()["id"]
+        cur.execute(
+            """
+            SELECT s.strategy_name FROM qd_strategies_trading s
+            WHERE (s.tenant_id = %(tenant)s OR (s.tenant_id IS NULL AND s.user_id = %(user)s))
+            """,
+            {"tenant": bob_personal, "user": 2},
+        )
+        names = {r["strategy_name"] for r in cur.fetchall()}
+        if names != {"bob-bot"}:
+            _fail(f"personal strategy list is wrong: {names}")
+        _ok("acting in his own tenant shows bob his strategy, not alice's")
+        cur.execute(
+            """
+            SELECT s.strategy_name FROM qd_strategies_trading s
+            WHERE (s.tenant_id = %(tenant)s OR (s.tenant_id IS NULL AND s.user_id = %(user)s))
+            """,
+            {"tenant": carol_personal, "user": 3},
+        )
+        if cur.fetchall():
+            _fail("another tenant can see the team's strategies")
+        _ok("another tenant sees none of them")
+
+        print("9. attribution report")
         cur.execute("SELECT * FROM qd_tenant_attribution_v")
         for row in cur.fetchall():
             print(

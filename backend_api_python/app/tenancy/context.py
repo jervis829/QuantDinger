@@ -225,6 +225,39 @@ def bind_tenant_context(context: TenantContext) -> Iterator[TenantContext]:
         _store(previous)
 
 
+def worker_context(user_id: int, tenant_id: Optional[int]) -> TenantContext:
+    """Resolve the context a worker must bind before touching one row.
+
+    A background job has no request, so it cannot inherit a tenant. It knows,
+    however, which row it is working on. This turns ``(owner, row tenant)`` into
+    a context: the row's own tenant when it has one, otherwise the owner's
+    personal tenant (the row predates the migration).
+
+    Raises :class:`MissingTenantContext` when neither resolves, so the job
+    fails loudly instead of running unscoped.
+    """
+    try:
+        owner = int(user_id or 0)
+        tenant = int(tenant_id or 0)
+    except (TypeError, ValueError):
+        raise MissingTenantContext()
+    if owner <= 0:
+        raise MissingTenantContext()
+    context = (
+        load_membership(owner, tenant) if tenant > 0 else load_personal_membership(owner)
+    )
+    if context is None:
+        raise MissingTenantContext()
+    return context
+
+
+@contextmanager
+def bind_row_tenant(user_id: int, tenant_id: Optional[int]) -> Iterator[TenantContext]:
+    """Bind :func:`worker_context` for the enclosed block."""
+    with bind_tenant_context(worker_context(user_id, tenant_id)) as context:
+        yield context
+
+
 def requested_tenant_id() -> Optional[int]:
     """Return the tenant id selected by the request, if any.
 

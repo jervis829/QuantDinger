@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from app.services.strategy_params import canonical_strategy_param_schema
 from app.tenancy.context import require_tenant
-from app.tenancy.scoping import scope
+from app.tenancy.scoping import ownership_scope, scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 
@@ -106,9 +106,16 @@ def _tenant_id() -> int:
     return int(require_tenant().tenant_id)
 
 
-def _ctx_pair() -> tuple[int, int]:
-    """Return ``(tenant_id, user_id)`` for the inline tenant predicate."""
-    return scope().params
+def _read_scope(user_id: int) -> tuple[str, tuple]:
+    """Ownership predicate for a read that names the acting user.
+
+    Reads are reachable from the trading runtime as well as from requests. With
+    a tenant active the caller sees the team's shared sources; without one the
+    predicate collapses to the caller's own rows, which is never wider. The
+    explicit ``user_id`` in every caller already pins the licence rule.
+    """
+    clause = ownership_scope(int(user_id), "s")
+    return clause.sql, clause.params
 
 
 def _is_licensed_source(row: Optional[Dict[str, Any]]) -> bool:
@@ -454,17 +461,18 @@ class ScriptSourceService:
             cur = db.cursor()
             # A version is visible when its source is visible *and* either the
             # source is unlicensed or the caller is the buyer.
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
+                f"""
                 SELECT v.id, v.source_id, v.user_id, v.version_no, v.name, v.description, v.code,
                        v.template_key, v.param_schema, v.metadata, v.created_at
                 FROM qd_script_source_versions v
                 JOIN qd_script_sources s ON s.id = v.source_id
                 WHERE v.id = ?
                   AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
-                  AND (s.tenant_id = ? OR (s.tenant_id IS NULL AND s.user_id = ?))
+                  AND {ownership}
                 """,
-                (int(version_id), int(user_id), *_ctx_pair()),
+                (int(version_id), int(user_id), *scope_params),
             )
             row = cur.fetchone()
             db.commit()
@@ -474,19 +482,20 @@ class ScriptSourceService:
     def get_latest_version(self, source_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         with get_db_connection() as db:
             cur = db.cursor()
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
+                f"""
                 SELECT v.id, v.source_id, v.user_id, v.version_no, v.name, v.description, v.code,
                        v.template_key, v.param_schema, v.metadata, v.created_at
                 FROM qd_script_source_versions v
                 JOIN qd_script_sources s ON s.id = v.source_id
                 WHERE v.source_id = ?
                   AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
-                  AND (s.tenant_id = ? OR (s.tenant_id IS NULL AND s.user_id = ?))
+                  AND {ownership}
                 ORDER BY v.version_no DESC
                 LIMIT 1
                 """,
-                (int(source_id), int(user_id), *_ctx_pair()),
+                (int(source_id), int(user_id), *scope_params),
             )
             row = cur.fetchone()
             cur.close()
@@ -495,17 +504,18 @@ class ScriptSourceService:
     def restore_version(self, version_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         with get_db_connection() as db:
             cur = db.cursor()
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
+                f"""
                 SELECT v.source_id, v.name, v.description, v.code, v.template_key,
                        v.param_schema, v.metadata
                 FROM qd_script_source_versions v
                 JOIN qd_script_sources s ON s.id = v.source_id
                 WHERE v.id = ?
                   AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
-                  AND (s.tenant_id = ? OR (s.tenant_id IS NULL AND s.user_id = ?))
+                  AND {ownership}
                 """,
-                (int(version_id), int(user_id), *_ctx_pair()),
+                (int(version_id), int(user_id), *scope_params),
             )
             row = self._version_row(cur.fetchone())
             if not row:

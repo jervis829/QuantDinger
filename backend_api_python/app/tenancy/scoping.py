@@ -32,7 +32,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.tenancy.context import require_tenant
+from app.tenancy.context import current_tenant_id, require_tenant
+from app.tenancy.errors import MissingTenantContext
 
 # `?` placeholders are converted to `%s` by PostgresCursor, matching the rest
 # of the codebase.
@@ -152,3 +153,34 @@ def tenant_scope_params(
 ) -> tuple[str, tuple[int, int]]:
     """Deprecated convenience form; use :func:`scope`."""
     return tenant_predicate(tenant_column, owner_column), scoped_params()
+
+
+def ownership_scope(
+    user_id: int | None = None,
+    alias: str = "",
+    *,
+    tenant_column: str = "tenant_id",
+    owner_column: str = "user_id",
+) -> ScopeClause:
+    """Ownership predicate for domains that a worker also touches.
+
+    Most services are only reachable from a request, so :func:`scope` - which
+    insists on a tenant - is the right choice there. Strategy rows are
+    different: the trading runtime reads and writes them from a worker that
+    has no request context, and it already knows which owner it is acting
+    for.
+
+    The rule stays fail-closed. With a tenant active, the tenant predicate
+    applies and teammates share the row. Without one, the predicate collapses
+    to ``owner_column = user_id`` - the pre-tenancy rule, which is never wider
+    than the tenant rule. If neither a tenant nor an owner is available the
+    call raises :class:`MissingTenantContext` rather than returning every row.
+    """
+    if current_tenant_id() is not None:
+        return scope(alias, tenant_column=tenant_column, owner_column=owner_column)
+    if user_id is None:
+        raise MissingTenantContext()
+    return ScopeClause(
+        owner_predicate(owner_column, alias=alias),
+        (int(user_id),),
+    )

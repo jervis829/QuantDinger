@@ -19,10 +19,16 @@ import os
 from app.celery_app import celery_app
 
 # Domains already migrated to tenant ownership: (table, owner column).
+# Strategy history is deliberately absent: those rows inherit their strategy's
+# tenant through the migration's cascade, and attributing them from `user_id`
+# here would fight that rule if a strategy is re-homed between runs.
 _TENANT_SCOPED_TABLES = (
     ("qd_watchlist", "user_id"),
     ("qd_universes", "user_id"),
     ("qd_universe_snapshots", "user_id"),
+    ("qd_indicator_codes", "user_id"),
+    ("qd_script_sources", "user_id"),
+    ("qd_strategies_trading", "user_id"),
 )
 
 

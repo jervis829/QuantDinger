@@ -54,6 +54,7 @@ from app.services.settings.capabilities import is_live_trading_enabled
 from app.services.strategy_runtime.bot_type import resolve_bot_type
 from app.services.strategy_runtime.health import load_runtime_health
 from app.services.strategy_v2 import inspect_strategy_v2
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -177,6 +178,7 @@ def _attach_runtime_health(rows, *, user_id: int | None = None, client_timezone:
 
 @strategy_blp.route("/strategies", methods=["GET"])
 @login_required
+@tenant_required()
 def list_strategies():
     user_id = int(g.user_id)
     rows = get_strategy_service().list_strategies(user_id=user_id)
@@ -190,6 +192,7 @@ def list_strategies():
 
 @strategy_blp.route("/strategies/<int:strategy_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def get_strategy(strategy_id: int):
     row = _strategy(strategy_id)
     if not row:
@@ -203,6 +206,7 @@ def get_strategy(strategy_id: int):
 
 @strategy_blp.route("/strategies", methods=["POST"])
 @login_required
+@tenant_required()
 def create_strategy():
     try:
         payload = dict(request.get_json() or {})
@@ -216,6 +220,7 @@ def create_strategy():
 
 @strategy_blp.route("/strategies/<int:strategy_id>", methods=["PUT"])
 @login_required
+@tenant_required()
 def update_strategy(strategy_id: int):
     try:
         changed = get_strategy_service().update_strategy(
@@ -233,6 +238,7 @@ def update_strategy(strategy_id: int):
 
 @strategy_blp.route("/strategies/<int:strategy_id>", methods=["DELETE"])
 @login_required
+@tenant_required()
 def delete_strategy(strategy_id: int):
     from app.services.strategy import StrategyDeleteBlocked
 
@@ -250,6 +256,7 @@ def delete_strategy(strategy_id: int):
 
 @strategy_blp.route("/strategies/<int:strategy_id>/start", methods=["POST"])
 @login_required
+@tenant_required()
 def start_strategy(strategy_id: int):
     row = _strategy(strategy_id)
     if not row:
@@ -285,6 +292,7 @@ def start_strategy(strategy_id: int):
 
 @strategy_blp.route("/strategies/<int:strategy_id>/stop", methods=["POST"])
 @login_required
+@tenant_required()
 def stop_strategy(strategy_id: int):
     row = _strategy(strategy_id)
     if not row:
@@ -314,6 +322,7 @@ def stop_strategy(strategy_id: int):
 
 @strategy_blp.route("/strategies/<int:strategy_id>/commands/<int:command_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def strategy_command_status(strategy_id: int, command_id: int):
     if not _strategy(strategy_id):
         return _error("strategyV2.strategyNotFound", 404)

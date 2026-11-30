@@ -15,6 +15,7 @@ from app.services.strategy_runtime.executors import (
     preview_executor,
 )
 from app.services.strategy_v2.deployment import get_strategy_v2_deployment_service
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -77,6 +78,7 @@ def generate_executor_strategy():
 
 @strategy_blp.route("/strategies/executors/create", methods=["POST"])
 @login_required
+@tenant_required()
 def create_executor_strategy():
     try:
         payload = request.get_json() or {}

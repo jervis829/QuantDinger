@@ -1,6 +1,6 @@
 # Tenant data ownership inventory
 
-Status: **v1, steps 1-6 of the tenancy rollout** (QuantDinger 5.6.1).
+Status: **v1, steps 1-7 of the tenancy rollout** (QuantDinger 5.6.1).
 Scope: every durable table in `migrations/init.sql`, every human/agent API
 surface, and every background worker. This is the checklist the migration
 follows; update a row when its domain is migrated.
@@ -155,6 +155,7 @@ Banking-shaped domains go last because a mistake there moves money.
    **Migrated in this change.** Three visibility tiers apply (see below).
 3. **strategies, script sources/versions, strategy logs/notifications** - the
    runtime reads these; requires the worker checklist in section 4.
+   **Migrated in this change.** Strategy history cascades from the definition.
 4. **backtests, factor research, universes/research artifacts** - read-mostly.
 5. **portfolio, positions, alerts, rebalance** - read-heavy, order-adjacent.
 6. **`P` domains** (credentials, billing, referrals, MFA, agent tokens) -
@@ -173,7 +174,9 @@ Banking-shaped domains go last because a mistake there moves money.
 | `/api/indicator/*` | indicator IDE: list, save, versions, restore, delete, AI workspace | **Migrated.** `@tenant_required()`; authored rows shared with the tenant, purchases stay with the buyer. |
 | `/api/strategies/script-sources/*` | script source CRUD, versions, compile | **Migrated.** tenant predicate; marketplace-derived copies stay with the buyer. |
 | `/api/agent/v1/indicators/*` | agent indicator read/write | **Migrated.** Acts in the token owner's tenant; tenancy errors map to the agent envelope. |
-| `/api/strategy*`, `/api/bots/*` | runtime control, orders | Pending (step 3) |
+| `/api/strategies/*`, `/api/strategies/executors/*` | strategy CRUD, start/stop, commands | **Migrated.** `@tenant_required()`; teammates share a strategy, its history and its control. |
+| `/api/strategies/review-report*`, `/api/strategy-evolution/*` | review and parameter search | **Migrated.** Reads script sources through the owner's tenant. |
+| `/api/backtest/jobs`, `/api/backtest/run` | research jobs | **Migrated** for source resolution; run rows stay **D** until step 8. |
 | `/api/backtest/*`, `/api/factors/*` | research jobs | Pending (step 4) |
 | `/api/portfolio/*`, `/api/account/*`, broker adapters | positions, orders | Pending (step 5) |
 | `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | Pending (step 6, **P** semantics) |
@@ -205,6 +208,32 @@ Re-homing a row into a team cascades: the authoring migration re-points version
 history at the indicator's tenant, so a teammate who can read the code can also
 read its revisions. A purchase never cascades.
 
+### Strategy ownership and the runtime
+
+A strategy is the first migrated domain whose rows control something with side
+effects. Its ownership is settled before anything executes:
+
+- `qd_strategies_trading.tenant_id` names the owning tenant. A member can read
+  and, with `PERM_WRITE`, start, stop, edit and delete it.
+- Everything recorded *about* the strategy follows it: commands, equity
+  snapshots, notifications, logs, trades, positions, order batches and review
+  reports. The migration re-points those rows whenever a strategy moves, so a
+  teammate who may see a bot may also see why it did what it did.
+- Pre-tenancy strategies are attributed to the owner's **personal** tenant.
+  Upgrading a single-user install never widens who can see a running bot.
+
+Workers are the awkward case: they have no request and therefore no tenant.
+Two rules cover them, and neither one widens access:
+
+| Situation | Rule |
+| --- | --- |
+| The job has the row | `bind_row_tenant(row.user_id, row.tenant_id)` before touching tenant-scoped services; a row with no tenant resolves to the owner's personal tenant. |
+| The job has only an owner (runtime code load) | Read with `ownership_scope(owner)`: owner-scoped when no tenant is bound, team-shared when one is. |
+| Neither tenant nor owner resolves | `tenant.context_required`; the job fails instead of running unscoped. |
+
+`strategy.py` exposes the predicate as `strategy_scope(strategy_id, user_id)` so
+the read, the status update, the restart and the delete cannot drift apart.
+
 Every migrated handler carries `@login_required` then `@tenant_required()`.
 Order matters: the tenant context depends on `g.user_id`, which only
 `login_required` establishes.
@@ -217,8 +246,8 @@ supply a tenant. Background work uses `bind_tenant_context(...)` and never
 
 | Worker | Reads/writes | Tenant plan |
 | --- | --- | --- |
-| `trading-worker` (runtimes, reconciliation) | D: strategies, positions, orders | Iterate per strategy; bind the strategy's `tenant_id`. Step 3. |
-| `strategy-dispatcher-worker` | D: shards, universes | Bind tenant from the shard payload. Step 3. |
+| `trading-worker` (runtimes, reconciliation) | D: strategies, positions, orders | Iterate per strategy; bind the strategy's `tenant_id`. **Done** - `bind_row_tenant` on the source load; every row read stays owner- or tenant-scoped. |
+| `strategy-dispatcher-worker` | D: shards, universes | Bind tenant from the shard payload. Global discovery stays global, execution binds. |
 | `strategy-evaluator-worker` | S: leases, inbox; D: strategies | Leases stay global (**S**); business reads bind tenant. Step 3. |
 | `kafka-audit-worker` | S: events | No tenant filtering; validate `tenant_id` presence in event contracts. |
 | `scheduler-worker` | D: portfolio, deployment, payments | Bind tenant per schedule row. Step 5. |

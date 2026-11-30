@@ -128,3 +128,84 @@ def test_attribution_view_exists_for_operators():
     view = sql.split("CREATE OR REPLACE VIEW qd_tenant_attribution_v", 1)[1]
     assert "FROM qd_watchlist" in view and "FROM qd_universes" in view
     assert view.count("tenant_id IS NULL") == 2
+
+
+AUTHORING = MIGRATIONS / "20261130_tenant_authoring_scoping.sql"
+STRATEGY = MIGRATIONS / "20261130_tenant_strategy_scoping.sql"
+
+
+def test_authoring_and_strategy_migrations_exist():
+    assert AUTHORING.exists(), "authoring scoping migration missing"
+    assert STRATEGY.exists(), "strategy scoping migration missing"
+
+
+def test_every_strategy_child_table_carries_a_tenant_column():
+    """A child row that loses its tenant is a row the runtime cannot scope."""
+    sql = _read(STRATEGY)
+    children = (
+        "qd_strategy_commands",
+        "qd_strategy_equity_snapshots",
+        "qd_strategy_notifications",
+        "qd_strategy_review_reports",
+        "qd_strategy_logs",
+        "qd_strategy_trades",
+        "qd_strategy_positions",
+        "qd_strategy_order_batches",
+    )
+    for table in children:
+        block = sql.split(f"ALTER TABLE {table}", 1)
+        assert len(block) == 2, f"{table} has no tenant column"
+        assert "ADD COLUMN IF NOT EXISTS tenant_id" in block[1][:200], table
+        assert f"idx_{table.replace('qd_', '', 1)}_tenant" in sql or f"{table}(tenant_id)" in sql
+
+
+def test_strategy_history_follows_its_strategy():
+    """Attribution must survive a strategy being re-homed into a team."""
+    sql = _read(STRATEGY)
+    for table in (
+        "qd_strategy_commands",
+        "qd_strategy_logs",
+        "qd_strategy_equity_snapshots",
+        "qd_strategy_trades",
+        "qd_strategy_positions",
+        "qd_strategy_order_batches",
+    ):
+        statement = sql.split(f"UPDATE {table} AS", 1)[1].split(";", 1)[0]
+        assert "IS DISTINCT FROM" in statement, f"{table} does not follow a re-home"
+
+
+def test_strategy_backfill_targets_personal_tenants_only():
+    sql = _read(STRATEGY)
+    backfill = sql.split("UPDATE qd_strategies_trading AS s", 1)[1].split(";", 1)[0]
+    assert "tenant_type = 'personal'" in backfill
+    assert "billing_owner_user_id = s.user_id" in backfill
+
+
+def test_strategy_view_replaces_rather_than_extending():
+    """CREATE OR REPLACE VIEW cannot add columns; the migration must drop."""
+    sql = _read(STRATEGY)
+    drop = sql.index("DROP VIEW IF EXISTS qd_tenant_attribution_v")
+    create = sql.index("CREATE OR REPLACE VIEW qd_tenant_attribution_v")
+    assert drop < create
+
+
+def test_strategy_migration_is_registered_after_authoring():
+    db_py = (Path(__file__).resolve().parent.parent / "app" / "utils" / "db.py").read_text(encoding="utf-8")
+    authoring_at = db_py.index("tenant-authoring-scoping-20261130")
+    strategy_at = db_py.index("tenant-strategy-scoping-20261130")
+    assert authoring_at < strategy_at
+    assert "qd_strategies_trading" in db_py[strategy_at:strategy_at + 400]
+
+
+def test_backfill_task_covers_every_migrated_domain():
+    task = (Path(__file__).resolve().parent.parent / "app" / "tasks" / "tenancy.py").read_text(encoding="utf-8")
+    for table in (
+        "qd_watchlist",
+        "qd_universes",
+        "qd_indicator_codes",
+        "qd_script_sources",
+        "qd_strategies_trading",
+    ):
+        assert f'("{table}", "user_id")' in task, table
+    # History inherits through the migration cascade, not through owner rows.
+    assert "qd_strategy_logs" not in task

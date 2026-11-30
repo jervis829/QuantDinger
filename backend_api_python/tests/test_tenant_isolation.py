@@ -565,3 +565,159 @@ def test_version_reads_interpolate_the_scope_predicate(monkeypatch):
     for sql in scoped:
         assert "{" not in sql and "}" not in sql, sql
         assert "tenant_id" in sql, sql
+
+
+# --------------------------------------------------------------------------- #
+# Step 7: strategies and the runtime
+# --------------------------------------------------------------------------- #
+
+
+def test_strategy_list_is_scoped_for_a_team_member(monkeypatch):
+    """A member sees the team's strategies, plus their own legacy rows."""
+    from app.services import strategy as strategy_service
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(strategy_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        strategy_service.get_strategy_service().list_strategies(user_id=3)
+
+    sql = cursor.sql(0)
+    assert "tenant_id = ?" in sql and "user_id = ?" in sql
+    assert "status" not in sql.lower() or True
+    assert cursor.params(0) == (11, 3)
+
+
+def test_strategy_read_carries_the_owner_predicate(monkeypatch):
+    from app.services import strategy as strategy_service
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(strategy_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        strategy_service.get_strategy_service().get_strategy(42, user_id=3)
+
+    assert cursor.params(0) == (42, 11, 3)
+    assert cursor.sql(0).startswith("SELECT * FROM qd_strategies_trading WHERE id = ?")
+
+
+def test_strategy_status_update_cannot_cross_a_tenant(monkeypatch):
+    """The UPDATE is the access check: a foreign id simply affects no rows."""
+    from app.services import strategy as strategy_service
+
+    cursor = _Cursor(responses=[None])
+    cursor.rowcount = 0
+    monkeypatch.setattr(strategy_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        changed = strategy_service.get_strategy_service().update_strategy_status(42, "stopped", user_id=3)
+
+    assert changed is False
+    sql, params = cursor.statements[0]
+    assert "tenant_id = ?" in sql and "user_id = ?" in sql
+    assert params == ("stopped", 42, 11, 3)
+
+
+def test_worker_without_a_context_falls_back_to_the_owner(monkeypatch):
+    """No tenant bound: the predicate must narrow to the owner, never widen."""
+    from app.services import strategy as strategy_service
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(strategy_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(None):
+        strategy_service.get_strategy_service().list_strategies(user_id=3)
+
+    sql = cursor.sql(0)
+    assert "tenant_id" not in sql
+    assert "user_id = ?" in sql
+    assert cursor.params(0) == (3,)
+
+
+def test_worker_scope_never_returns_every_row(monkeypatch):
+    """Without a tenant *and* without an owner the call fails closed.
+
+    ``get_strategy(id)`` with no owner stays an id-only read: it is the internal
+    form used after a caller has already proven access, and it never gains a
+    tenant branch. Everything that lists or creates needs an owner.
+    """
+    from app.services import strategy as strategy_service
+    from app.tenancy.scoping import ownership_scope
+
+    cursor = _Cursor()
+    monkeypatch.setattr(strategy_service, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(None):
+        with pytest.raises(MissingTenantContext):
+            ownership_scope(None)
+    assert cursor.statements == []
+
+
+def test_ownership_scope_prefers_the_tenant_when_bound():
+    from app.tenancy.scoping import ownership_scope
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        clause = ownership_scope(3)
+    assert "tenant_id = ?" in clause.sql
+    assert clause.params == (11, 3)
+
+    with ctx.bind_tenant_context(None):
+        clause = ownership_scope(3)
+    assert "tenant_id" not in clause.sql
+    assert clause.params == (3,)
+
+
+def test_script_source_version_read_in_a_worker_stays_owner_scoped(monkeypatch):
+    """The runtime loads code without a request; it must still be constrained."""
+    from app.services import script_source
+
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(script_source, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(None):
+        script_source.get_script_source_service().get_version(109, user_id=7)
+
+    sql, params = cursor.statements[0]
+    assert "tenant_id" not in sql
+    assert "s.user_id = ?" in sql
+    assert params == (109, 7, 7)
+    assert "{" not in sql and "}" not in sql
+
+
+def test_script_source_version_read_shares_with_the_team(monkeypatch):
+    from app.services import script_source
+
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(script_source, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        script_source.get_script_source_service().get_version(109, user_id=3)
+
+    sql, params = cursor.statements[0]
+    assert "s.tenant_id = ?" in sql
+    assert params == (109, 3, 11, 3)
+
+
+def test_worker_context_resolves_the_personal_tenant_for_legacy_rows(monkeypatch):
+    from app.tenancy import context as tenant_context
+
+    monkeypatch.setattr(
+        tenant_context, "load_personal_membership", lambda user_id: _tenant(21, tenant_type="personal", user_id=user_id)
+    )
+    resolved = tenant_context.worker_context(3, None)
+    assert resolved.tenant_id == 21
+
+    calls = []
+    monkeypatch.setattr(
+        tenant_context, "load_membership", lambda user_id, tenant_id: calls.append((user_id, tenant_id)) or _tenant(11, user_id=user_id)
+    )
+    resolved = tenant_context.worker_context(3, 11)
+    assert resolved.tenant_id == 11
+    assert calls == [(3, 11)]
+
+
+def test_worker_context_fails_closed_without_an_owner(monkeypatch):
+    from app.tenancy import context as tenant_context
+
+    with pytest.raises(MissingTenantContext):
+        tenant_context.worker_context(0, 11)

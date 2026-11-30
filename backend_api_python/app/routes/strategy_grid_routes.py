@@ -6,6 +6,7 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -15,6 +16,7 @@ logger = get_logger(__name__)
 
 @strategy_blp.route('/strategies/grid-resting-orders', methods=['GET'])
 @login_required
+@tenant_required()
 def get_grid_resting_orders():
     """List resting grid limit orders tracked for a live grid bot."""
     try:
