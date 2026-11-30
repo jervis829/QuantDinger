@@ -20,6 +20,7 @@ from app.services.custom_factors import (
     list_custom_factors,
     save_custom_factor,
 )
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -30,6 +31,7 @@ factors_blp = Blueprint("factors", __name__)
 
 @factors_blp.route("/custom/generate", methods=["POST"])
 @login_required
+@tenant_required()
 def generate_custom_factor():
     """Generate a private draft using the strategy AI code-generation tariff."""
     from app.services.custom_factor_ai import FactorGenerationError, generate_factor_candidate
@@ -46,6 +48,7 @@ def generate_custom_factor():
 
 @factors_blp.route("", methods=["GET"])
 @login_required
+@tenant_required()
 def factor_catalog():
     try:
         factor_type = str(request.args.get("type") or request.args.get("factor_type") or "").strip()
@@ -91,6 +94,7 @@ def factor_catalog():
 
 @factors_blp.route("/<string:factor_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def factor_detail(factor_id: str):
     try:
         if factor_id.lower().startswith("custom:"):
@@ -102,6 +106,7 @@ def factor_detail(factor_id: str):
 
 @factors_blp.route("/custom/validate", methods=["POST"])
 @login_required
+@tenant_required()
 def validate_custom_factor():
     try:
         payload = request.get_json(silent=True) or {}
@@ -122,6 +127,7 @@ def validate_custom_factor():
 
 @factors_blp.route("/custom", methods=["POST"])
 @login_required
+@tenant_required()
 def create_custom_factor():
     try:
         data = save_custom_factor(int(g.user_id), request.get_json(silent=True) or {})
@@ -135,6 +141,7 @@ def create_custom_factor():
 
 @factors_blp.route("/custom/<int:factor_id>", methods=["DELETE"])
 @login_required
+@tenant_required()
 def delete_custom_factor(factor_id: int):
     try:
         archive_custom_factor(int(g.user_id), factor_id)
@@ -145,6 +152,7 @@ def delete_custom_factor(factor_id: int):
 
 @factors_blp.route("/research", methods=["POST"])
 @login_required
+@tenant_required()
 def factor_research():
     try:
         payload = request.get_json(silent=True) or {}
@@ -170,6 +178,7 @@ def factor_research():
 
 @factors_blp.route("/fundamentals/coverage", methods=["GET"])
 @login_required
+@tenant_required()
 def fundamental_coverage():
     try:
         return jsonify({
@@ -184,6 +193,7 @@ def fundamental_coverage():
 
 @factors_blp.route("/fundamentals/sync", methods=["POST"])
 @login_required
+@tenant_required()
 def fundamental_sync():
     try:
         payload = request.get_json(silent=True) or {}

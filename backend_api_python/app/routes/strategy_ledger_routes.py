@@ -7,6 +7,7 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
@@ -201,6 +202,7 @@ def _virtual_trades_payload(strategy_id: int, *, leverage: float, market_type: s
 
 @strategy_blp.route('/strategies/trades', methods=['GET'])
 @login_required
+@tenant_required()
 def get_trades():
     """Get trade records for the current user's strategy."""
     try:
@@ -516,6 +518,7 @@ def _build_strategy_equity_curve(user_id: int, strategy_id: int):
 
 @strategy_blp.route('/strategies/equityCurve', methods=['GET'])
 @login_required
+@tenant_required()
 def get_equity_curve():
     """Get equity curve for the current user's strategy."""
     try:
@@ -537,6 +540,7 @@ def get_equity_curve():
 
 @strategy_blp.route('/strategies/performance', methods=['GET'])
 @login_required
+@tenant_required()
 def get_strategy_performance():
     """Get strategy performance metrics."""
     try:

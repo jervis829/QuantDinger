@@ -177,6 +177,23 @@ def test_generation_endpoint_requires_auth_and_uses_authenticated_user(monkeypat
     client = app.test_client()
     assert client.post("/api/factors/custom/generate", json={"prompt": "idea"}).status_code == 401
     monkeypatch.setattr(auth, "verify_token", lambda _: {"user_id": 7, "_verified_user_role": "user", "_verified_username": "test"})
+    # The factor routes are tenant-scoped; this harness has no database, so
+    # resolve a fixed context for the acting user.
+    from app.tenancy import context as tenant_context
+    from app.tenancy.context import TenantContext
+
+    monkeypatch.setattr(
+        tenant_context,
+        "ensure_context",
+        lambda user_id: TenantContext(
+            tenant_id=1,
+            tenant_type="personal",
+            slug="p-7",
+            name="Factor Test",
+            role="owner",
+            user_id=int(user_id),
+        ),
+    )
     calls = []
     monkeypatch.setattr(service, "generate_factor_candidate", lambda user, payload: calls.append(user) or {"candidate": {"name": "test"}})
     response = client.post("/api/factors/custom/generate", json={"prompt": "idea", "user_id": 99}, headers={"Authorization": "Bearer test"})

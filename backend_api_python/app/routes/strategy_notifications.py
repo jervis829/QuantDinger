@@ -5,6 +5,7 @@ import traceback
 from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
@@ -49,6 +50,7 @@ def _user_notification_scope(user_id: int, strategy_id: int | None = None) -> tu
 
 @strategy_blp.route('/strategies/notifications', methods=['GET'])
 @login_required
+@tenant_required()
 def get_strategy_notifications():
     """Strategy signal notifications for the current user."""
     try:
@@ -106,6 +108,7 @@ def get_strategy_notifications():
 
 @strategy_blp.route('/strategies/notifications/unread-count', methods=['GET'])
 @login_required
+@tenant_required()
 def get_unread_notification_count():
     """Get unread notification count for the current user."""
     try:
@@ -147,6 +150,7 @@ def get_unread_notification_count():
 
 @strategy_blp.route('/strategies/notifications/read', methods=['POST'])
 @login_required
+@tenant_required()
 def mark_notification_read():
     """Mark a single notification as read for the current user."""
     try:
@@ -179,6 +183,7 @@ def mark_notification_read():
 
 @strategy_blp.route('/strategies/notifications/read-all', methods=['POST'])
 @login_required
+@tenant_required()
 def mark_all_notifications_read():
     """Mark all notifications as read for the current user."""
     try:
@@ -204,6 +209,7 @@ def mark_all_notifications_read():
 
 @strategy_blp.route('/strategies/notifications/clear', methods=['DELETE'])
 @login_required
+@tenant_required()
 def clear_notifications():
     """Clear all notifications for the current user."""
     try:

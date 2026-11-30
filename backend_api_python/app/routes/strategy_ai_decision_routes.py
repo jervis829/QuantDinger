@@ -5,11 +5,13 @@ from flask import g, jsonify, request
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
 from app.services.ai_decision_filter import list_ai_decisions
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 
 
 @strategy_blp.route('/strategies/ai-decisions', methods=['GET'])
 @login_required
+@tenant_required()
 def get_strategy_ai_decisions():
     strategy_id = int(request.args.get('id') or 0)
     if strategy_id <= 0:
