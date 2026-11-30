@@ -4,6 +4,8 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.services.backtest_limits import backtest_range_policy_metadata
+from app.tenancy.decorators import tenant_required
+from app.tenancy.errors import TenantError
 from app.services.script_source import get_script_source_service
 from app.services.strategy_v2 import (
     StrategyBacktestRepository,
@@ -78,6 +80,7 @@ def _has_successful_script_backtest(user_id: int, source_id: int, code: str) -> 
 
 @strategy_blp.route("/strategies/script-sources/publish-readiness", methods=["GET"])
 @login_required
+@tenant_required()
 def get_script_source_publish_readiness():
     try:
         source_id = int(request.args.get("id") or 0)
@@ -107,6 +110,7 @@ def get_script_source_publish_readiness():
 
 @strategy_blp.route("/strategies/script-templates", methods=["GET"])
 @login_required
+@tenant_required()
 def list_script_templates():
     try:
         items = get_script_source_service().list_templates()
@@ -118,10 +122,13 @@ def list_script_templates():
 
 @strategy_blp.route("/strategies/script-sources", methods=["GET"])
 @login_required
+@tenant_required()
 def list_script_sources():
     try:
         items = [_mask_hidden_source(item) for item in get_script_source_service().list_sources(g.user_id)]
         return jsonify({"code": 1, "msg": "success", "data": {"items": items}})
+    except TenantError as exc:
+        return jsonify({"code": 0, "msg": exc.code, "data": {"items": []}}), exc.status_code
     except Exception as exc:
         logger.error("list_script_sources failed: %s", exc)
         return jsonify({"code": 0, "msg": str(exc), "data": {"items": []}}), 500
@@ -129,6 +136,7 @@ def list_script_sources():
 
 @strategy_blp.route("/strategies/script-sources/detail", methods=["GET"])
 @login_required
+@tenant_required()
 def get_script_source_detail():
     try:
         source_id = int(request.args.get("id") or 0)
@@ -145,6 +153,7 @@ def get_script_source_detail():
 
 @strategy_blp.route("/strategies/script-sources/create", methods=["POST"])
 @login_required
+@tenant_required()
 def create_script_source():
     try:
         payload = _attach_v2_manifest(_source_payload())
@@ -161,6 +170,7 @@ def create_script_source():
 
 @strategy_blp.route("/strategies/script-sources/update", methods=["PUT", "POST"])
 @login_required
+@tenant_required()
 def update_script_source():
     try:
         source_id = int(request.args.get("id") or 0)
@@ -179,6 +189,7 @@ def update_script_source():
 
 @strategy_blp.route("/strategies/script-sources/compile", methods=["POST"])
 @login_required
+@tenant_required()
 def compile_script_source_v2():
     try:
         payload = _source_payload()
@@ -219,6 +230,7 @@ def compile_script_source_v2():
 
 @strategy_blp.route("/strategies/script-sources/delete", methods=["DELETE", "POST"])
 @login_required
+@tenant_required()
 def delete_script_source():
     try:
         source_id = int(request.args.get("id") or 0)
@@ -235,6 +247,7 @@ def delete_script_source():
 
 @strategy_blp.route("/strategies/script-sources/versions", methods=["GET"])
 @login_required
+@tenant_required()
 def list_script_source_versions():
     try:
         source_id = int(request.args.get("sourceId") or 0)
@@ -254,6 +267,7 @@ def list_script_source_versions():
 
 @strategy_blp.route("/strategies/script-sources/versions/<int:version_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def get_script_source_version(version_id: int):
     try:
         item = get_script_source_service().get_version(version_id, g.user_id)
@@ -269,6 +283,7 @@ def get_script_source_version(version_id: int):
 
 @strategy_blp.route("/strategies/script-sources/versions/restore", methods=["POST"])
 @login_required
+@tenant_required()
 def restore_script_source_version():
     try:
         payload = _source_payload()
@@ -297,6 +312,7 @@ def restore_script_source_version():
 
 @strategy_blp.route("/strategies/script-sources/publish", methods=["POST"])
 @login_required
+@tenant_required()
 def publish_script_source():
     try:
         from app.services.settings.capabilities import is_marketplace_enabled

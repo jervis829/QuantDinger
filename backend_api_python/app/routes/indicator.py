@@ -43,6 +43,10 @@ from app.services.indicator_versions import (
     restore_version as restore_indicator_code_version,
 )
 from app.utils.auth import login_required
+from app.tenancy.decorators import tenant_required
+from app.tenancy.errors import TenantError
+from app.tenancy.context import require_tenant
+from app.tenancy.scoping import scope
 from app.services.indicator_validation import (
     generate_mock_df,
     indicator_debug_summary,
@@ -332,6 +336,7 @@ def _indicator_human_summary(
 
 @indicator_blp.route("/getIndicators", methods=["GET"])
 @login_required
+@tenant_required()
 def get_indicators():
     """
     Get indicator list for the current user.
@@ -342,21 +347,26 @@ def get_indicators():
     try:
         user_id = g.user_id
 
+        clause, scope_params = scope("i")
         with get_db_connection() as db:
             cur = db.cursor()
-            # Get user's own indicators (both purchased and custom).
+            # The tenant's authored indicators plus the caller's own purchases.
+            # Marketplace listings authored by others belong to the community
+            # browser, not to a user's IDE list.
             cur.execute(
-                """
+                f"""
                 SELECT
-                  id, user_id, is_buy, end_time, name, code, description,
-                  publish_to_community, pricing_type, price, is_encrypted, preview_image, vip_free,
-                  COALESCE(asset_type, 'indicator') as asset_type,
-                  createtime, updatetime, created_at, updated_at
-                FROM qd_indicator_codes
-                WHERE user_id = ?
-                ORDER BY id DESC
+                  i.id, i.user_id, i.tenant_id, i.is_buy, i.end_time, i.name, i.code,
+                  i.description, i.publish_to_community, i.pricing_type, i.price,
+                  i.is_encrypted, i.preview_image, i.vip_free,
+                  COALESCE(i.asset_type, 'indicator') as asset_type,
+                  i.createtime, i.updatetime, i.created_at, i.updated_at
+                FROM qd_indicator_codes i
+                WHERE {clause}
+                  AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
+                ORDER BY i.id DESC
                 """,
-                (user_id,),
+                (*scope_params, int(user_id)),
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -370,6 +380,8 @@ def get_indicators():
         ]
         out = [_row_to_indicator(r, user_id) for r in rows]
         return jsonify({"code": 1, "msg": "success", "data": out})
+    except TenantError as e:
+        return jsonify({"code": 0, "msg": e.code, "data": []}), e.status_code
     except Exception as e:
         logger.error(f"get_indicators failed: {str(e)}", exc_info=True)
         return jsonify({"code": 0, "msg": str(e), "data": []}), 500
@@ -377,6 +389,7 @@ def get_indicators():
 
 @indicator_blp.route("/saveIndicator", methods=["POST"])
 @login_required
+@tenant_required()
 def save_indicator():
     """
     Create or update an indicator for the current user.
@@ -454,9 +467,14 @@ def save_indicator():
             cur = db.cursor()
             existing_is_buy = 0
             if indicator_id and indicator_id > 0:
+                # An author may edit their own indicator from any tenant context;
+                # a teammate may edit it only while acting in the owning tenant.
+                # Purchases are excluded from editing below, not here.
+                _edit_clause, _edit_params = scope("i")
                 cur.execute(
-                    "SELECT is_buy, preview_image FROM qd_indicator_codes WHERE id = ? AND user_id = ?",
-                    (indicator_id, user_id),
+                    f"SELECT i.is_buy, i.preview_image FROM qd_indicator_codes i "
+                    f"WHERE i.id = ? AND {_edit_clause}",
+                    (int(indicator_id), *_edit_params),
                 )
                 _existing_buy = cur.fetchone()
                 existing_is_buy = int((_existing_buy or {}).get("is_buy") or 0)
@@ -534,12 +552,14 @@ def save_indicator():
                 cur.execute(
                     """
                     INSERT INTO qd_indicator_codes
-                      (user_id, is_buy, end_time, name, code, description,
+                      (user_id, tenant_id, is_buy, end_time, name, code, description,
                        publish_to_community, pricing_type, price, preview_image, vip_free, asset_type, review_status, is_encrypted,
                        createtime, updatetime, created_at, updated_at)
-                    VALUES (?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                    VALUES (?, ?, 0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
                     """,
-                    (user_id, name, code, description, publish_to_community, pricing_type, price, preview_image, vip_free, asset_type, review_status, 1 if code_hidden else 0, now, now),
+                    (user_id, int(require_tenant().tenant_id), name, code, description,
+                     publish_to_community, pricing_type, price, preview_image, vip_free,
+                     asset_type, review_status, 1 if code_hidden else 0, now, now),
                 )
                 indicator_id = int(cur.lastrowid or 0)
             if indicator_id and indicator_id > 0:
@@ -576,6 +596,7 @@ def save_indicator():
 
 @indicator_blp.route("/versions", methods=["GET"])
 @login_required
+@tenant_required()
 def list_indicator_versions():
     """List saved code versions for one indicator owned by the current user."""
     try:
@@ -592,6 +613,7 @@ def list_indicator_versions():
         return jsonify({"code": 0, "msg": str(e), "data": []}), 500
 @indicator_blp.route("/versions/<int:version_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def get_indicator_version(version_id: int):
     """Get one saved code version."""
     try:
@@ -604,6 +626,7 @@ def get_indicator_version(version_id: int):
         return jsonify({"code": 0, "msg": str(e), "data": None}), 500
 @indicator_blp.route("/versions/restore", methods=["POST"])
 @login_required
+@tenant_required()
 def restore_indicator_version():
     """Restore one code version to the current indicator and keep the restore as a new version."""
     try:
@@ -620,6 +643,7 @@ def restore_indicator_version():
         return jsonify({"code": 0, "msg": str(e), "data": None}), 500
 @indicator_blp.route("/deleteIndicator", methods=["POST"])
 @login_required
+@tenant_required()
 def delete_indicator():
     """Delete an indicator by id for the current user."""
     try:
@@ -802,6 +826,7 @@ def get_indicator_preview_image(filename: str):
 
 @indicator_blp.route("/aiWorkspace/<int:indicator_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def indicator_ai_workspace(indicator_id: int):
     """Load the bounded AI authoring workspace for one owned indicator."""
     try:
@@ -818,6 +843,7 @@ def indicator_ai_workspace(indicator_id: int):
 
 @indicator_blp.route("/aiWorkspace/<int:indicator_id>", methods=["DELETE"])
 @login_required
+@tenant_required()
 def delete_indicator_ai_workspace(indicator_id: int):
     """Clear conversation and pending candidates without touching saved code."""
     try:
@@ -834,6 +860,7 @@ def delete_indicator_ai_workspace(indicator_id: int):
 
 @indicator_blp.route("/aiWorkspace/changes/<int:change_id>/status", methods=["POST"])
 @login_required
+@tenant_required()
 def update_indicator_ai_change_status(change_id: int):
     """Mark a generated candidate as applied or discarded."""
     try:

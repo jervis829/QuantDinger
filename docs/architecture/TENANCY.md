@@ -102,8 +102,8 @@ a worker with `bind_tenant_context(...)`.
 | 3 | Invitations, expiry worker, acceptance flow | **Done** |
 | 4 | Attribution migration for watchlist + universes, backfill task | **Done** |
 | 5 | First domain migrations: watchlists, universes, agent research | **Done** |
-| 6 | Indicators, AI workspace, script sources | Next |
-| 7 | Strategies and the trading runtime (needs the worker checklist) | Planned |
+| 6 | Indicators, AI workspace, script sources (`20261130_tenant_authoring_scoping.sql`) | **Done** |
+| 7 | Strategies and the trading runtime (needs the worker checklist) | Next |
 | 8 | Backtests, factor research | Planned |
 | 9 | Portfolio, positions, alerts | Planned |
 | 10 | `P` domains: credentials, billing, referrals, agent tokens | Planned |

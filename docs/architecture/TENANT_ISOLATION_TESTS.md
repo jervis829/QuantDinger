@@ -98,7 +98,9 @@ The gate fails the release when any of these change without an updated test:
 - `app/tenancy/**`
 - `app/services/tenant_service.py`, `app/services/tenant_invite_service.py`
 - a service listed in the inventory as migrated (`watchlist.py`,
-  `universe.py`)
+  `universe.py`, `indicator_workspace.py`, `indicator_versions.py`,
+  `indicator_params.py`, `indicator_ai_workspace.py`,
+  `strategy_ai_workspace.py`, `script_source.py`)
 
 ## 7. Live PostgreSQL procedure (L5)
 
@@ -106,8 +108,10 @@ Mirrors `tests/integration/check_agent_billing_postgres.py`:
 
 1. Create schema `qd_tenancy_test_<uuid>`; set `search_path`.
 2. Apply `init.sql` and both tenancy migrations.
-3. Insert the fixture users/tenants/memberships above.
+3. Insert the fixture users/tenants/memberships above, including one tenant
+   indicator, one purchase, one script source and one marketplace copy.
 4. Run the matrix with real `PostgresCursor` (placeholder conversion included).
 5. Assert `qd_tenant_attribution_v` shows zero unattributed rows after the
-   backfill task runs.
+   backfill task runs, and that the `private_rows` column counts licences
+   (`is_buy = 1`, marketplace-derived script sources) per table.
 6. Drop the schema in `finally`; never touch business tables.

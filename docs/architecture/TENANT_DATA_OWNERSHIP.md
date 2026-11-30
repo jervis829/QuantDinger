@@ -1,6 +1,6 @@
 # Tenant data ownership inventory
 
-Status: **v1, step 1-5 of the tenancy rollout** (QuantDinger 5.6.1).
+Status: **v1, steps 1-6 of the tenancy rollout** (QuantDinger 5.6.1).
 Scope: every durable table in `migrations/init.sql`, every human/agent API
 surface, and every background worker. This is the checklist the migration
 follows; update a row when its domain is migrated.
@@ -152,6 +152,7 @@ Banking-shaped domains go last because a mistake there moves money.
 1. **watchlist, universes, universe_snapshots** - lowest risk, already
    user-scoped, no exchange side effects. **Migrated in this change.**
 2. **indicators, AI workspace, script sources** - authored content.
+   **Migrated in this change.** Three visibility tiers apply (see below).
 3. **strategies, script sources/versions, strategy logs/notifications** - the
    runtime reads these; requires the worker checklist in section 4.
 4. **backtests, factor research, universes/research artifacts** - read-mostly.
@@ -169,12 +170,40 @@ Banking-shaped domains go last because a mistake there moves money.
 | `/api/market/watchlist/*` | get, add, remove, prices | **Migrated.** `@tenant_required()` + tenant predicate in `watchlist.py`. |
 | `/api/universes/*` | CRUD, clone, members, snapshot | **Migrated.** tenant predicate; system universes remain global. |
 | `/api/agent/v1/research/*` | universes, watchlist | **Migrated.** Agent acts in the owner's personal tenant. |
-| `/api/indicators/*`, `/api/ai/*` | indicator IDE, AI workspace | Pending (step 2) |
+| `/api/indicator/*` | indicator IDE: list, save, versions, restore, delete, AI workspace | **Migrated.** `@tenant_required()`; authored rows shared with the tenant, purchases stay with the buyer. |
+| `/api/strategies/script-sources/*` | script source CRUD, versions, compile | **Migrated.** tenant predicate; marketplace-derived copies stay with the buyer. |
+| `/api/agent/v1/indicators/*` | agent indicator read/write | **Migrated.** Acts in the token owner's tenant; tenancy errors map to the agent envelope. |
 | `/api/strategy*`, `/api/bots/*` | runtime control, orders | Pending (step 3) |
 | `/api/backtest/*`, `/api/factors/*` | research jobs | Pending (step 4) |
 | `/api/portfolio/*`, `/api/account/*`, broker adapters | positions, orders | Pending (step 5) |
 | `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | Pending (step 6, **P** semantics) |
 | `/api/admin/*`, `/api/users/*` | platform admin | **Not tenant-scoped by design.** Platform role != tenant membership. |
+
+### Authoring visibility tiers
+
+`qd_indicator_codes` is dual-purpose: it holds both private IDE rows and
+community-market rows. Authoring reads therefore use a predicate that has three
+tiers, and the community browser (`community_service.py`) is deliberately **not**
+tenant-scoped.
+
+| Tier | Detected by | Visible to |
+| --- | --- | --- |
+| Tenant-authored | `tenant_id = <acting tenant>` | every active member of that tenant |
+| Legacy / unattributed | `tenant_id IS NULL` | the original `user_id` only |
+| Licence | `is_buy = 1`, or `qd_script_sources.source_marketplace_indicator_id IS NOT NULL` | the buyer only, even inside a team |
+
+A licence row is attributed to the buyer's personal tenant so reporting can see
+it, but the sharing predicate always adds `user_id = <caller>`. Sharing the row
+would grant unlicensed access; sharing the code would leak a paid artifact. The
+origin column decides this, not `metadata.code_hidden`, which is a display hint.
+
+Conversation tables (`qd_ai_workspace_threads/_messages/_changes`) are always
+per-user: they are one person's notes about a shared asset, not team
+documentation. They carry `tenant_id` for attribution only.
+
+Re-homing a row into a team cascades: the authoring migration re-points version
+history at the indicator's tenant, so a teammate who can read the code can also
+read its revisions. A purchase never cascades.
 
 Every migrated handler carries `@login_required` then `@tenant_required()`.
 Order matters: the tenant context depends on `g.user_id`, which only

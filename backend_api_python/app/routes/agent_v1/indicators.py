@@ -13,6 +13,7 @@ from app.services.indicator_workspace import (
     save_user_indicator,
     validate_indicator_code,
 )
+from app.tenancy.errors import TenantError
 from app.utils.agent_auth import SCOPE_R, SCOPE_W, agent_required, current_user_id
 from app.utils.logger import get_logger
 from flask import request
@@ -22,6 +23,11 @@ from . import agent_v1_bp
 from ._helpers import clip_int, envelope, error, get_json_or_400
 
 logger = get_logger(__name__)
+
+
+def _tenant_error(exc: TenantError):
+    """Map a fail-closed tenancy signal onto the agent error envelope."""
+    return error(exc.status_code, exc.code, http=exc.status_code)
 
 
 @agent_v1_bp.route("/indicators/authoring-contract", methods=["GET"])
@@ -36,7 +42,10 @@ def indicator_authoring_contract():
 def list_indicators():
     """List tenant indicators (compact; no code body)."""
     limit = clip_int(request.args.get("limit"), default=50, lo=1, hi=200)
-    rows = list_user_indicators(current_user_id(), limit=limit)
+    try:
+        rows = list_user_indicators(current_user_id(), limit=limit)
+    except TenantError as exc:
+        return _tenant_error(exc)
     return envelope(rows)
 
 
@@ -44,7 +53,10 @@ def list_indicators():
 @agent_required(SCOPE_R)
 def get_indicator(indicator_id: int):
     """Fetch one indicator including ``code``."""
-    row = get_user_indicator(current_user_id(), indicator_id)
+    try:
+        row = get_user_indicator(current_user_id(), indicator_id)
+    except TenantError as exc:
+        return _tenant_error(exc)
     if not row:
         return error(404, "Indicator not found", http=404)
     return envelope(row)
@@ -111,13 +123,18 @@ def save_indicator():
             description=body.get("description") or body.get("indicator_description"),
             indicator_id=indicator_id,
         )
+    except TenantError as exc:
+        return _tenant_error(exc)
     except ValueError as ve:
         return error(400, str(ve))
     except Exception as exc:
         logger.error(f"agent_v1/indicators save failed: {exc}", exc_info=True)
         return error(500, "save_indicator failed", details=str(exc), http=500)
 
-    row = get_user_indicator(current_user_id(), new_id)
+    try:
+        row = get_user_indicator(current_user_id(), new_id)
+    except TenantError as exc:
+        return _tenant_error(exc)
     return envelope(
         {"indicator_id": new_id, "indicator": row},
         message="saved",

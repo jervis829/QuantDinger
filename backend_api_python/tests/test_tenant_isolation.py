@@ -432,3 +432,136 @@ def test_permissions_are_persisted_with_membership():
     """Role -> bitmask comes from one place so cached bits cannot drift."""
     assert permissions_for_role("owner") != permissions_for_role("admin")
     assert permissions_for_role("viewer") == 1
+
+
+# --------------------------------------------------------------------------- #
+# I7: authoring domains (indicators, AI workspace, script sources)
+# --------------------------------------------------------------------------- #
+#
+# Three visibility tiers must hold for every authoring table:
+#   * tenant rows are readable/writable by members acting in that tenant;
+#   * legacy rows (tenant_id IS NULL) stay with their original owner;
+#   * marketplace licences (is_buy = 1) never leave the buyer, even in a team.
+
+
+def test_indicator_update_is_tenant_scoped_and_attaches_owner(monkeypatch):
+    from app.services import indicator_workspace
+
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(
+        indicator_workspace, "get_db_connection", lambda: _Connection(cursor)
+    )
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        indicator_workspace.save_user_indicator(
+            user_id=3,
+            code="def initialize(context):\n    pass\n",
+            name="n",
+            description="d",
+            indicator_id=55,
+        )
+
+    sql = cursor.sql(0)
+    assert "UPDATE qd_indicator_codes AS i" in sql
+    assert "i.tenant_id = ?" in sql
+    assert "i.tenant_id IS NULL AND i.user_id = ?" in sql
+    # A legacy row is claimed by the acting tenant on first write.
+    assert "tenant_id = COALESCE(i.tenant_id, ?)" in sql
+    # Purchased rows are excluded from editing by the same statement.
+    assert "i.is_buy" in sql
+    assert cursor.params(0)[-2:] == (11, 3)
+
+
+def test_indicator_list_excludes_foreign_community_listings(monkeypatch):
+    from app.services import indicator_workspace
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(
+        indicator_workspace, "get_db_connection", lambda: _Connection(cursor)
+    )
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        indicator_workspace.list_user_indicators(3, limit=10)
+
+    sql = cursor.sql()
+    assert "i.tenant_id = ?" in sql
+    # Marketplace listings authored by somebody else must not appear in the
+    # IDE list of a teammate, and the caller's own published rows still do.
+    assert "COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?" in sql
+    assert cursor.params() == (11, 3, 3)
+
+
+def test_indicator_versions_are_scoped_and_carry_tenant(monkeypatch):
+    from app.services import indicator_versions
+
+    cursor = _Cursor(responses=[{"id": 55}, []])
+    monkeypatch.setattr(
+        indicator_versions, "get_db_connection", lambda: _Connection(cursor)
+    )
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        ok, rows = indicator_versions.list_versions(3, 55)
+
+    assert ok is True and rows == []
+
+    sql = cursor.sql(1)
+    assert "JOIN qd_indicator_codes i" in sql
+    assert "i.tenant_id = ?" in sql
+    assert "v.indicator_id = ?" in sql
+    assert cursor.params(1) == (55, 11, 3, 3)
+
+
+def test_indicator_version_insert_persists_tenant(monkeypatch):
+    from app.services import indicator_versions
+
+    cursor = _Cursor(responses=[{"version_no": 1}, None])
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        indicator_versions.insert_indicator_version(cursor, 55, 3, "n", "d", "c")
+
+    insert_sql = cursor.sql(1)
+    assert "tenant_id" in insert_sql
+    assert cursor.params(1)[2] == 11
+
+
+def test_authoring_domains_fail_closed_without_tenant(monkeypatch):
+    """A missing tenant context must raise, never fall back to an open query."""
+    from app.services import indicator_versions, indicator_workspace
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(
+        indicator_workspace, "get_db_connection", lambda: _Connection(cursor)
+    )
+    monkeypatch.setattr(
+        indicator_versions, "get_db_connection", lambda: _Connection(cursor)
+    )
+
+    with pytest.raises(MissingTenantContext):
+        indicator_workspace.list_user_indicators(3)
+    with pytest.raises(MissingTenantContext):
+        indicator_versions.list_versions(3, 55)
+    assert cursor.statements == []
+
+
+def test_version_reads_interpolate_the_scope_predicate(monkeypatch):
+    """A non-f-string SQL literal would leave ``{clause}`` in the statement.
+
+    That silently drops the tenant predicate and widens access, so assert the
+    rendered SQL never contains an unformatted placeholder.
+    """
+    from app.services import indicator_versions
+
+    cursor = _Cursor(responses=[{"id": 55}, [], {"id": 9}, {"indicator_id": 55}, None])
+    monkeypatch.setattr(
+        indicator_versions, "get_db_connection", lambda: _Connection(cursor)
+    )
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        indicator_versions.list_versions(3, 55)
+        indicator_versions.get_version(3, 9)
+        indicator_versions.restore_version(3, 9, 1700000000)
+
+    assert cursor.statements, "expected SQL statements"
+    scoped = [
+        sql for sql, _params in cursor.statements
+        if sql.lstrip().startswith(("SELECT v.", "UPDATE qd_indicator_codes"))
+    ]
+    assert scoped, "expected tenant-scoped statements"
+    for sql in scoped:
+        assert "{" not in sql and "}" not in sql, sql
+        assert "tenant_id" in sql, sql

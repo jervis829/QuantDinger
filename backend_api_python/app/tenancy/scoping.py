@@ -1,6 +1,6 @@
 """SQL scoping primitives shared by domain services.
 
-Two visibility tiers exist while a domain is being migrated:
+Three visibility tiers exist while a domain is being migrated:
 
 ``TENANT``
     Rows created after the migration carry ``tenant_id`` and are visible to
@@ -12,14 +12,25 @@ Two visibility tiers exist while a domain is being migrated:
     only to that user, through their personal tenant. Nothing is rewritten at
     upgrade time; a row is attributed when its owner next writes it.
 
-Both tiers are expressed as one predicate so a single query cannot accidentally
-apply only one of them::
+``PRIVATE``
+    Rows that must never be shared even inside a team, because the row itself
+    is a *licence* (a marketplace purchase) or belongs to one person's session.
+    They are matched on ``user_id`` alone, whatever their tenant says.
 
-    WHERE (...tenant predicate...) AND qd_watchlist.asset_id = ?
+All three are exposed through :func:`scope` so a query gets its predicate and
+its parameter tuple from **one call**. That removes the ordering hazard of
+composing two kinds of placeholder in one statement: the tuple is guaranteed to
+match the predicate it was built with.
 
-Callers pass ``scoped_params()`` in the same order as the placeholders appear.
+Example::
+
+    clause, params = scope("w")
+    cur.execute(f"SELECT ... FROM qd_watchlist w WHERE {clause} AND w.asset_id = ?",
+                (*params, asset_id))
 """
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from app.tenancy.context import require_tenant
 
@@ -35,17 +46,46 @@ TENANT_OR_LEGACY = (
 # credentials or billing receipts).
 LEGACY_OWNED_ONLY = "({owner_col} = ?)"
 
+# Per-user only, independent of tenant: marketplace licences and session data.
+PRIVATE_OWNED_ONLY = "({owner_col} = ?)"
 
-def tenant_predicate(tenant_column: str = "tenant_id", owner_column: str = "user_id") -> str:
+
+def _qualify(alias: str, column: str) -> str:
+    """Render ``alias.column`` for a code-constant identifier pair.
+
+    Callers sometimes pass a pre-qualified column (``"w.user_id"``); both forms
+    are accepted so existing call sites keep working.
+    """
+    column = str(column)
+    if "." in column or not alias:
+        return column
+    return f"{alias}.{column}"
+
+
+def tenant_predicate(
+    tenant_column: str = "tenant_id",
+    owner_column: str = "user_id",
+    alias: str = "",
+) -> str:
     """Return the shared-or-legacy ownership predicate.
 
-    Identifiers are code constants, never user input.
+    Identifiers are code constants, never user input. Prefer :func:`scope`,
+    which also returns the matching parameters.
     """
-    return TENANT_OR_LEGACY.format(tenant_col=tenant_column, owner_col=owner_column)
+    return TENANT_OR_LEGACY.format(
+        tenant_col=_qualify(alias, tenant_column),
+        owner_col=_qualify(alias, owner_column),
+    )
 
 
-def owner_predicate(owner_column: str = "user_id") -> str:
-    return LEGACY_OWNED_ONLY.format(owner_col=owner_column)
+def owner_predicate(owner_column: str = "user_id", alias: str = "") -> str:
+    """Return the legacy-only predicate (visible to the owner, nobody else)."""
+    return LEGACY_OWNED_ONLY.format(owner_col=_qualify(alias, owner_column))
+
+
+def private_predicate(owner_column: str = "user_id", alias: str = "") -> str:
+    """Return the per-user predicate used for licences and sessions."""
+    return PRIVATE_OWNED_ONLY.format(owner_col=_qualify(alias, owner_column))
 
 
 def scoped_params() -> tuple[int, int]:
@@ -63,6 +103,52 @@ def scoped_params() -> tuple[int, int]:
     return int(context.tenant_id), int(user_id)
 
 
-def tenant_scope_params(tenant_column: str = "tenant_id", owner_column: str = "user_id") -> tuple[str, tuple[int, int]]:
-    """Convenience: return both the predicate and its parameters."""
+def private_params() -> tuple[int]:
+    """Return ``(user_id,)`` for :func:`private_predicate`."""
+    return (scoped_params()[1],)
+
+
+@dataclass(frozen=True)
+class ScopeClause:
+    """A predicate plus exactly the parameters it needs, in positional order."""
+
+    sql: str
+    params: tuple
+
+    def __iter__(self):
+        """Allow ``clause, params = scope(...)`` at call sites."""
+        yield self.sql
+        yield self.params
+
+    def with_params(self, *extra) -> tuple:
+        """Return this clause's parameters followed by query-specific ones."""
+        return (*self.params, *extra)
+
+
+def scope(
+    alias: str = "",
+    *,
+    tenant_column: str = "tenant_id",
+    owner_column: str = "user_id",
+) -> ScopeClause:
+    """Return the shared-or-legacy predicate and its parameter tuple."""
+    return ScopeClause(
+        tenant_predicate(tenant_column, owner_column, alias=alias),
+        scoped_params(),
+    )
+
+
+def private_scope(alias: str = "", *, owner_column: str = "user_id") -> ScopeClause:
+    """Return the per-user-only predicate and its parameter tuple."""
+    return ScopeClause(
+        private_predicate(owner_column, alias=alias),
+        private_params(),
+    )
+
+
+def tenant_scope_params(
+    tenant_column: str = "tenant_id",
+    owner_column: str = "user_id",
+) -> tuple[str, tuple[int, int]]:
+    """Deprecated convenience form; use :func:`scope`."""
     return tenant_predicate(tenant_column, owner_column), scoped_params()

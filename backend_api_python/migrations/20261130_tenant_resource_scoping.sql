@@ -98,15 +98,20 @@ WHERE s.tenant_id IS NULL
 -- Left in place as a queryable view so operators can confirm the upgrade kept
 -- every legacy row reachable by exactly one owner.
 
+-- The column list is part of this migration's contract: a later migration
+-- that appends columns must DROP the view first, because
+-- CREATE OR REPLACE VIEW cannot add columns.
 CREATE OR REPLACE VIEW qd_tenant_attribution_v AS
 SELECT 'qd_watchlist'::text AS table_name,
        COUNT(*) AS total_rows,
        COUNT(*) FILTER (WHERE tenant_id IS NOT NULL) AS attributed_rows,
-       COUNT(*) FILTER (WHERE tenant_id IS NULL) AS unattributed_rows
+       COUNT(*) FILTER (WHERE tenant_id IS NULL) AS unattributed_rows,
+       0::bigint AS private_rows
 FROM qd_watchlist
 UNION ALL
 SELECT 'qd_universes',
        COUNT(*),
        COUNT(*) FILTER (WHERE tenant_id IS NOT NULL),
-       COUNT(*) FILTER (WHERE tenant_id IS NULL)
+       COUNT(*) FILTER (WHERE tenant_id IS NULL),
+       0::bigint
 FROM qd_universes;

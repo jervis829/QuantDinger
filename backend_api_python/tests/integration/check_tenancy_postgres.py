@@ -91,6 +91,77 @@ CREATE TABLE qd_universe_snapshots (
     CONSTRAINT uq_universe_snapshots_key UNIQUE (universe_id, user_id, as_of_date, content_hash)
 );
 
+CREATE TABLE qd_indicator_codes (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    is_buy INTEGER NOT NULL DEFAULT 0,
+    name VARCHAR(255) NOT NULL DEFAULT '',
+    code TEXT,
+    publish_to_community INTEGER NOT NULL DEFAULT 0,
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
+    review_status VARCHAR(20) DEFAULT 'approved',
+    asset_type VARCHAR(32) DEFAULT 'indicator',
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_indicator_code_versions (
+    id SERIAL PRIMARY KEY,
+    indicator_id INTEGER NOT NULL REFERENCES qd_indicator_codes(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    version_no INTEGER NOT NULL,
+    name VARCHAR(255) DEFAULT '',
+    code TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_ai_workspace_threads (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    asset_type VARCHAR(32) NOT NULL,
+    asset_id INTEGER NOT NULL,
+    title VARCHAR(255) DEFAULT '',
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (user_id, asset_type, asset_id)
+);
+CREATE TABLE qd_ai_workspace_messages (
+    id SERIAL PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES qd_ai_workspace_threads(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    role VARCHAR(16) NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_ai_workspace_changes (
+    id SERIAL PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES qd_ai_workspace_threads(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    asset_type VARCHAR(32) NOT NULL,
+    asset_id INTEGER NOT NULL,
+    base_code_hash VARCHAR(64) NOT NULL,
+    candidate_code TEXT NOT NULL,
+    status VARCHAR(24) DEFAULT 'candidate',
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_script_sources (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL DEFAULT '',
+    code TEXT,
+    source_marketplace_indicator_id INTEGER,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_script_source_versions (
+    id SERIAL PRIMARY KEY,
+    source_id INTEGER NOT NULL REFERENCES qd_script_sources(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL,
+    version_no INTEGER NOT NULL,
+    name VARCHAR(255) DEFAULT '',
+    code TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
 -- Fixtures: alice=1, bob=2, carol=3, dave=4, platform admin=9
 INSERT INTO qd_users (username, password_hash, email, role) VALUES
     ('alice', 'x', 'alice@example.com', 'user'),
@@ -106,6 +177,17 @@ INSERT INTO qd_universes (user_id, code, name, universe_type) VALUES
     (2, 'bob-u',   'Bob U',   'manual'),
     (NULL, 'sp500', 'S&P 500', 'manual');
 UPDATE qd_universes SET is_system = TRUE WHERE code = 'sp500';
+-- Legacy authoring data: alice's own indicator, and one she bought from carol.
+INSERT INTO qd_indicator_codes (user_id, is_buy, name, code) VALUES
+    (1, 0, 'alice-trend', 'pass'),
+    (1, 1, 'carol-paid', 'secret');
+INSERT INTO qd_indicator_code_versions (indicator_id, user_id, version_no, name, code)
+    SELECT id, 1, 1, name, code FROM qd_indicator_codes WHERE name = 'alice-trend';
+INSERT INTO qd_script_sources (user_id, name, code) VALUES (1, 'alice-strat', 'pass');
+INSERT INTO qd_script_sources (user_id, name, code, source_marketplace_indicator_id)
+    VALUES (1, 'bought-strat', 'secret', 2);
+INSERT INTO qd_ai_workspace_threads (user_id, asset_type, asset_id, title)
+    VALUES (1, 'indicator', 1, 'alice notes');
 """
 
 TENANT_SQL = """
@@ -147,13 +229,21 @@ def main() -> int:
         cur.execute(PRE_TENANCY_SQL)
         cur.execute("SELECT COUNT(*) AS n FROM qd_watchlist")
         rows_before = cur.fetchone()["n"]
-        for name in ("20261130_tenant_organizations.sql", "20261130_tenant_resource_scoping.sql"):
+        for name in (
+            "20261130_tenant_organizations.sql",
+            "20261130_tenant_resource_scoping.sql",
+            "20261130_tenant_authoring_scoping.sql",
+        ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
             _ok(f"applied {name}")
         # Retry safety: the bootstrap ledger re-runs changed components.
-        for name in ("20261130_tenant_organizations.sql", "20261130_tenant_resource_scoping.sql"):
+        for name in (
+            "20261130_tenant_organizations.sql",
+            "20261130_tenant_resource_scoping.sql",
+            "20261130_tenant_authoring_scoping.sql",
+        ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
-        _ok("both migrations are re-runnable")
+        _ok("all migrations are re-runnable")
         cur.execute("SELECT COUNT(*) AS n FROM qd_watchlist")
         if cur.fetchone()["n"] != rows_before:
             _fail("row count changed during migration")
@@ -237,10 +327,83 @@ def main() -> int:
             else:
                 _fail(f"{label}: no constraint violation")
 
-        print("7. attribution report")
+        print("7. authoring domains (indicators / versions / script sources)")
+        cur.execute(
+            "SELECT id FROM qd_tenants WHERE tenant_type = 'personal' AND billing_owner_user_id = 1"
+        )
+        alice_personal = cur.fetchone()["id"]
+        cur.execute("SELECT id FROM qd_indicator_codes WHERE name = 'alice-trend'")
+        trend = cur.fetchone()["id"]
+        cur.execute("SELECT id FROM qd_indicator_codes WHERE name = 'carol-paid'")
+        paid = cur.fetchone()["id"]
+        # Share alice's authored indicator with the team, keep the purchase private.
+        cur.execute("UPDATE qd_indicator_codes SET tenant_id = %s WHERE id = %s", (team, trend))
+        # Re-apply the authoring migration: its follow-up statements move the
+        # version history along with the indicator, which is what the ledger
+        # does on an upgrade where the file changed.
+        cur.execute(
+            (MIGRATIONS / "20261130_tenant_authoring_scoping.sql").read_text(encoding="utf-8")
+        )
+        cur.execute(
+            "UPDATE qd_script_sources SET tenant_id = %s WHERE name = 'alice-strat'", (team,)
+        )
+        AUTHORING_SQL = """
+            SELECT i.name FROM qd_indicator_codes i
+            WHERE (i.tenant_id = %(tenant)s OR (i.tenant_id IS NULL AND i.user_id = %(user)s))
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = %(user)s)
+              AND (COALESCE(i.is_buy, 0) = 0 OR i.user_id = %(user)s)
+        """
+        for label, tenant, user, expected in (
+            ("teammate sees the shared indicator", team, 2, {"alice-trend"}),
+            ("teammate cannot see the purchase", team, 2, {"alice-trend"}),
+            ("author sees it while acting in the team", team, 1, {"alice-trend"}),
+            ("outsider sees nothing of the team", carol_personal, 3, set()),
+            ("sharing moved the row out; only the purchase remains in the personal tenant",
+             alice_personal, 1, {"carol-paid"}),
+        ):
+            cur.execute(AUTHORING_SQL, {"tenant": tenant, "user": user})
+            seen = {r["name"] for r in cur.fetchall()}
+            if seen != expected:
+                _fail(f"{label}: expected {expected}, got {seen}")
+            _ok(label)
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_indicator_codes WHERE id = %s AND is_buy = 1"
+            " AND tenant_id IS NOT NULL", (paid,)
+        )
+        if cur.fetchone()["n"] != 1:
+            _fail("purchased indicator lost its attribution")
+        _ok("purchase attributed for reporting but excluded from sharing")
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_indicator_code_versions WHERE indicator_id = %s"
+            " AND tenant_id = %s", (trend, team)
+        )
+        if cur.fetchone()["n"] < 1:
+            _fail("version history not attributed to the shared tenant")
+        _ok("version history follows the indicator's tenant")
+        cur.execute(
+            "SELECT name FROM qd_script_sources s"
+            " WHERE (s.tenant_id = %(tenant)s OR (s.tenant_id IS NULL AND s.user_id = %(user)s))"
+            "   AND (s.source_marketplace_indicator_id IS NULL OR s.user_id = %(user)s)",
+            {"tenant": team, "user": 2},
+        )
+        sources = {r["name"] for r in cur.fetchall()}
+        if sources != {"alice-strat"}:
+            _fail(f"script source sharing is wrong: {sources}")
+        _ok("authored script source shared, marketplace copy stays with its buyer")
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_ai_workspace_threads WHERE user_id = 2"
+        )
+        if cur.fetchone()["n"] != 0:
+            _fail("AI workspace threads leaked to a teammate")
+        _ok("AI workspace notes stay per-user inside a team")
+
+        print("8. attribution report")
         cur.execute("SELECT * FROM qd_tenant_attribution_v")
         for row in cur.fetchall():
-            print(f"        {row['table_name']}: {row['attributed_rows']}/{row['total_rows']} attributed")
+            print(
+                f"        {row['table_name']}: {row['attributed_rows']}/{row['total_rows']}"
+                f" attributed, {row['private_rows']} private"
+            )
         _ok("report readable")
 
         cur.close()
