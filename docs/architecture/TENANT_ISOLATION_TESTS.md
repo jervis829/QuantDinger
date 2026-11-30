@@ -103,6 +103,10 @@ The gate fails the release when any of these change without an updated test:
   `strategy_ai_workspace.py`, `script_source.py`, `strategy.py`,
   `custom_factors.py`, `strategy_v2/storage.py`, `portfolio_monitor.py`,
   `routes/portfolio.py`)
+- `app/tenancy/scoping.py` (`tenant_predicate`, `ownership_scope`,
+  `private_scope`) - the single place the three visibility tiers are defined
+- `app/tasks/tenancy.py` (`_TENANT_SCOPED_TABLES`) - the backfill list must
+  cover every migrated domain and nothing that inherits through a cascade
 
 ## 7. Live PostgreSQL procedure (L5)
 

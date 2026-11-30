@@ -108,6 +108,17 @@ a worker with `bind_tenant_context(...)`.
 | 9 | Portfolio, positions, alerts (`20261130_tenant_portfolio_scoping.sql`) | **Done** |
 | 10 | `P` domains: credentials, billing, referrals, agent tokens (`20261130_tenant_private_scoping.sql`) | **Done** |
 
+All ten steps are complete. The end state is five rules, and every table in
+the inventory follows exactly one of them:
+
+| Rule | What it means |
+| --- | --- |
+| **Shared** | `tenant_id` names the owning tenant; every active member sees the row. Most domains. |
+| **Cascaded** | The row has no audience of its own and follows its parent (strategy history, backtest children, factor versions, rebalance orders). |
+| **Licensed** | Attributed to the buyer's personal tenant, but reads always match `user_id`: purchases, marketplace-derived sources. |
+| **Personal** | `P` domains. Attributed for reporting only; every read is `user_id`-scoped; the FK is `ON DELETE SET NULL`. |
+| **Global** | `S` domains and system reference data. No column at all; never scoped, never widened. |
+
 Each step keeps the system runnable: new columns are additive and nullable,
 read paths accept both attributed and unattributed rows, and no step rewrites
 user data destructively.
