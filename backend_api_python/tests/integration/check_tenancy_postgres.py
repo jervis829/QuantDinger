@@ -235,6 +235,53 @@ CREATE TABLE qd_strategy_order_batches (
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE qd_user_factors (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+  name VARCHAR(120) NOT NULL,
+  expression TEXT NOT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE qd_user_factor_versions (
+  id BIGSERIAL PRIMARY KEY,
+  factor_id BIGINT NOT NULL REFERENCES qd_user_factors(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+  version_no INTEGER NOT NULL,
+  expression TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(factor_id, version_no)
+);
+CREATE TABLE qd_backtest_runs (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER,
+    source_id INTEGER NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'success',
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE qd_backtest_trades (
+    id SERIAL PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    side VARCHAR(32) DEFAULT ''
+);
+CREATE TABLE qd_backtest_equity_points (
+    id SERIAL PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    point_index INTEGER DEFAULT 0,
+    point_value DOUBLE PRECISION DEFAULT 0
+);
+CREATE TABLE qd_factor_research_runs (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    source_id INTEGER,
+    factor_id VARCHAR(64) NOT NULL DEFAULT '',
+    status VARCHAR(20) NOT NULL DEFAULT 'success',
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
 -- Fixtures: alice=1, bob=2, carol=3, dave=4, platform admin=9
 INSERT INTO qd_users (username, password_hash, email, role) VALUES
     ('alice', 'x', 'alice@example.com', 'user'),
@@ -269,6 +316,16 @@ INSERT INTO qd_strategy_logs (strategy_id, message)
     SELECT id, 'backfilled history' FROM qd_strategies_trading;
 INSERT INTO qd_strategy_equity_snapshots (user_id, strategy_id, equity)
     SELECT user_id, id, 1000 FROM qd_strategies_trading;
+-- Legacy research: one factor and one backtest per user.
+INSERT INTO qd_user_factors (user_id, name, expression) VALUES
+    (1, 'alice-factor', 'close/open'),
+    (2, 'bob-factor',   'high/low');
+INSERT INTO qd_user_factor_versions (factor_id, user_id, version_no, expression)
+    SELECT id, user_id, 1, expression FROM qd_user_factors;
+INSERT INTO qd_backtest_runs (user_id, source_id) VALUES (1, 1), (2, 2);
+INSERT INTO qd_backtest_trades (run_id, user_id) SELECT id, user_id FROM qd_backtest_runs;
+INSERT INTO qd_backtest_equity_points (run_id, point_index) SELECT id, 0 FROM qd_backtest_runs;
+INSERT INTO qd_factor_research_runs (user_id, factor_id) VALUES (1, 'f1'), (2, 'f2');
 """
 
 TENANT_SQL = """
@@ -315,6 +372,7 @@ def main() -> int:
             "20261130_tenant_resource_scoping.sql",
             "20261130_tenant_authoring_scoping.sql",
             "20261130_tenant_strategy_scoping.sql",
+            "20261130_tenant_research_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
             _ok(f"applied {name}")
@@ -324,6 +382,7 @@ def main() -> int:
             "20261130_tenant_resource_scoping.sql",
             "20261130_tenant_authoring_scoping.sql",
             "20261130_tenant_strategy_scoping.sql",
+            "20261130_tenant_research_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
         _ok("all migrations are re-runnable")
@@ -552,7 +611,49 @@ def main() -> int:
             _fail("another tenant can see the team's strategies")
         _ok("another tenant sees none of them")
 
-        print("9. attribution report")
+        print("9. backtests and factor research")
+        cur.execute("SELECT COUNT(*) AS n FROM qd_backtest_runs WHERE tenant_id IS NULL")
+        if cur.fetchone()["n"] != 0:
+            _fail("legacy backtest runs left unattributed")
+        _ok("legacy backtest runs attributed")
+        cur.execute("SELECT COUNT(*) AS n FROM qd_backtest_trades WHERE tenant_id IS NULL")
+        if cur.fetchone()["n"] != 0:
+            _fail("backtest trades left unattributed")
+        cur.execute("SELECT COUNT(*) AS n FROM qd_backtest_equity_points WHERE tenant_id IS NULL")
+        if cur.fetchone()["n"] != 0:
+            _fail("equity points left unattributed")
+        _ok("backtest children followed their run")
+        cur.execute("SELECT COUNT(*) AS n FROM qd_user_factor_versions WHERE tenant_id IS NULL")
+        if cur.fetchone()["n"] != 0:
+            _fail("factor versions left unattributed")
+        _ok("factor versions followed their factor")
+        # Research runs follow the same visibility rule as strategies.
+        cur.execute("UPDATE qd_backtest_runs SET tenant_id = %s WHERE user_id = 1", (team,))
+        cur.execute(
+            (MIGRATIONS / "20261130_tenant_research_scoping.sql").read_text(encoding="utf-8")
+        )
+        cur.execute(
+            """
+            SELECT r.id FROM qd_backtest_runs r
+            WHERE (r.tenant_id = %(tenant)s OR (r.tenant_id IS NULL AND r.user_id = %(user)s))
+            """,
+            {"tenant": team, "user": 2},
+        )
+        visible = cur.fetchall()
+        if not visible:
+            _fail("team member cannot see a shared backtest")
+        cur.execute(
+            """
+            SELECT r.id FROM qd_backtest_runs r
+            WHERE (r.tenant_id = %(tenant)s OR (r.tenant_id IS NULL AND r.user_id = %(user)s))
+            """,
+            {"tenant": carol_personal, "user": 3},
+        )
+        if cur.fetchall():
+            _fail("another tenant can see the team's backtests")
+        _ok("backtests are shared inside the tenant and invisible outside it")
+
+        print("10. attribution report")
         cur.execute("SELECT * FROM qd_tenant_attribution_v")
         for row in cur.fetchall():
             print(

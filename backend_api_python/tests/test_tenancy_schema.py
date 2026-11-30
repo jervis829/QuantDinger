@@ -205,7 +205,62 @@ def test_backfill_task_covers_every_migrated_domain():
         "qd_indicator_codes",
         "qd_script_sources",
         "qd_strategies_trading",
+        "qd_user_factors",
+        "qd_backtest_runs",
+        "qd_factor_research_runs",
     ):
         assert f'("{table}", "user_id")' in task, table
     # History inherits through the migration cascade, not through owner rows.
     assert "qd_strategy_logs" not in task
+
+
+RESEARCH = MIGRATIONS / "20261130_tenant_research_scoping.sql"
+
+
+def test_research_migration_exists():
+    assert RESEARCH.exists(), "research scoping migration missing"
+
+
+def test_research_tables_carry_a_tenant_column():
+    sql = _read(RESEARCH)
+    for table in (
+        "qd_user_factors",
+        "qd_user_factor_versions",
+        "qd_backtest_runs",
+        "qd_backtest_trades",
+        "qd_backtest_equity_points",
+        "qd_factor_research_runs",
+    ):
+        block = sql.split(f"ALTER TABLE {table}", 1)
+        assert len(block) == 2, f"{table} has no tenant column"
+        assert "ADD COLUMN IF NOT EXISTS tenant_id" in block[1][:200], table
+
+
+def test_research_children_follow_their_parent():
+    sql = _read(RESEARCH)
+    for table in ("qd_user_factor_versions", "qd_backtest_trades", "qd_backtest_equity_points"):
+        statement = sql.split(f"UPDATE {table} AS", 1)[1].split(";", 1)[0]
+        assert "IS DISTINCT FROM" in statement, f"{table} does not follow its parent"
+
+
+def test_equity_points_inherit_only_from_their_run():
+    """The table has no user_id, so the run is the sole source of ownership."""
+    sql = _read(RESEARCH)
+    statement = sql.split("UPDATE qd_backtest_equity_points AS", 1)[1].split(";", 1)[0]
+    assert "user_id" not in statement.replace("tenant_id", "")
+    assert "qd_backtest_runs" in statement
+
+
+def test_research_view_replaces_rather_than_extending():
+    sql = _read(RESEARCH)
+    drop = sql.index("DROP VIEW IF EXISTS qd_tenant_attribution_v")
+    create = sql.index("CREATE OR REPLACE VIEW qd_tenant_attribution_v")
+    assert drop < create
+
+
+def test_research_migration_is_registered_last():
+    db_py = (Path(__file__).resolve().parent.parent / "app" / "utils" / "db.py").read_text(encoding="utf-8")
+    strategy_at = db_py.index("tenant-strategy-scoping-20261130")
+    research_at = db_py.index("tenant-research-scoping-20261130")
+    assert strategy_at < research_at
+    assert "qd_backtest_runs" in db_py[research_at:research_at + 400]

@@ -104,8 +104,8 @@ a worker with `bind_tenant_context(...)`.
 | 5 | First domain migrations: watchlists, universes, agent research | **Done** |
 | 6 | Indicators, AI workspace, script sources (`20261130_tenant_authoring_scoping.sql`) | **Done** |
 | 7 | Strategies and the trading runtime (`20261130_tenant_strategy_scoping.sql`) | **Done** |
-| 8 | Backtests, factor research | Next |
-| 9 | Portfolio, positions, alerts | Planned |
+| 8 | Backtests, factor research (`20261130_tenant_research_scoping.sql`) | **Done** |
+| 9 | Portfolio, positions, alerts | Next |
 | 10 | `P` domains: credentials, billing, referrals, agent tokens | Planned |
 
 Each step keeps the system runnable: new columns are additive and nullable,

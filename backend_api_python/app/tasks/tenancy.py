@@ -29,6 +29,9 @@ _TENANT_SCOPED_TABLES = (
     ("qd_indicator_codes", "user_id"),
     ("qd_script_sources", "user_id"),
     ("qd_strategies_trading", "user_id"),
+    ("qd_user_factors", "user_id"),
+    ("qd_backtest_runs", "user_id"),
+    ("qd_factor_research_runs", "user_id"),
 )
 
 

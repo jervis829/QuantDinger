@@ -721,3 +721,147 @@ def test_worker_context_fails_closed_without_an_owner(monkeypatch):
 
     with pytest.raises(MissingTenantContext):
         tenant_context.worker_context(0, 11)
+
+
+# --------------------------------------------------------------------------- #
+# Step 8: backtests and factor research
+# --------------------------------------------------------------------------- #
+
+
+def test_backtest_list_is_scoped_for_a_team_member(monkeypatch):
+    from app.services.strategy_v2 import storage
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(storage, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        storage.StrategyBacktestRepository().list_runs(user_id=3)
+
+    sql, params = cursor.statements[0]
+    assert "tenant_id = ?" in sql
+    assert params == (11, 3, 50, 0)
+
+
+def test_backtest_get_run_cannot_cross_a_tenant(monkeypatch):
+    from app.services.strategy_v2 import storage
+
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(storage, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        run = storage.StrategyBacktestRepository().get_run(user_id=3, run_id=77)
+
+    assert run is None
+    sql, params = cursor.statements[0]
+    assert "WHERE id = ? AND" in sql and "tenant_id = ?" in sql
+    assert params == (77, 11, 3)
+    # `{}` is the empty JSON literal in the projection, not a stray placeholder.
+    assert "{" not in sql.replace("'{}'", "") and "}" not in sql.replace("'{}'", "")
+
+
+def test_backtest_success_lookup_shares_within_a_tenant(monkeypatch):
+    """A teammate's successful run means the source is already proven."""
+    from app.services.strategy_v2 import storage
+
+    cursor = _Cursor(responses=[{"id": 5}])
+    monkeypatch.setattr(storage, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        found = storage.StrategyBacktestRepository().has_successful_run(
+            user_id=3, source_id=9, code_hash="abc"
+        )
+
+    assert found is True
+    sql, params = cursor.statements[0]
+    assert "tenant_id = ?" in sql
+    assert params == (11, 3, 9, "abc")
+
+
+def test_factor_research_run_is_scoped(monkeypatch):
+    from app.services.strategy_v2 import storage
+
+    cursor = _Cursor(responses=[None])
+    monkeypatch.setattr(storage, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        run = storage.FactorResearchRepository().get_run(user_id=3, run_id=88)
+
+    assert run is None
+    sql, params = cursor.statements[0]
+    assert "tenant_id = ?" in sql
+    assert params == (88, 11, 3)
+
+
+def test_backtest_insert_keeps_columns_initials_and_params_in_step(monkeypatch):
+    """The tenant column was inserted mid-list: placeholders must still match.
+
+    A mismatch here fails only at runtime against a real database, so assert
+    the invariant directly on the statement the repository builds.
+    """
+    from app.services.strategy_v2 import storage
+
+    cursor = _Cursor(responses=[{"id": 12}])
+    cursor.rowcount = 1
+    cursor.lastrowid = 12
+    monkeypatch.setattr(storage, "get_db_connection", lambda: _Connection(cursor))
+    monkeypatch.setattr(storage, "compact_backtest_result", lambda result: result)
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        storage.StrategyBacktestRepository().persist_run(
+            user_id=3,
+            strategy_id=4,
+            source_id=9,
+            strategy_name="Shared bot",
+            market="Crypto",
+            symbol="BTC/USDT",
+            timeframe="1h",
+            start_date="2024-01-01",
+            end_date="2024-02-01",
+            initial_capital=1000.0,
+            commission=0.001,
+            slippage=0.0,
+            leverage=1.0,
+            params={},
+            manifest={},
+            result={"engine": {"version": "test"}, "resultStatus": "ok"},
+            code="pass",
+        )
+
+    insert_sql, insert_params = cursor.statements[0]
+    assert "tenant_id" in insert_sql.split("VALUES")[0]
+    assert insert_sql.count("?") == len(insert_params)
+    assert insert_params[0] == 3 and insert_params[1] == 11
+
+
+def test_custom_factors_are_shared_with_the_team(monkeypatch):
+    from app.services import custom_factors
+
+    cursor = _Cursor(responses=[[]])
+    monkeypatch.setattr(custom_factors, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        custom_factors.list_custom_factors(3)
+
+    sql, params = cursor.statements[0]
+    assert "tenant_id = ?" in sql
+    assert params == (11, 3)
+
+
+def test_custom_factor_stamps_the_acting_tenant(monkeypatch):
+    from app.services import custom_factors
+
+    expression = "close / open"
+    analysis = custom_factors.analyze_custom_factor(expression, {})
+    cursor = _Cursor(responses=[{"id": 41}, {"id": 41}, None, {"id": 41}])
+    monkeypatch.setattr(custom_factors, "get_db_connection", lambda: _Connection(cursor))
+    monkeypatch.setattr(custom_factors, "analyze_custom_factor", lambda *a, **k: analysis)
+
+    with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+        custom_factors.save_custom_factor(
+            3, {"name": "Momentum", "expression": expression, "directionHint": "neutral"}
+        )
+
+    insert_sql, insert_params = cursor.statements[0]
+    assert "tenant_id" in insert_sql.split("VALUES")[0]
+    assert insert_params[0] == 3 and insert_params[1] == 11
+    assert insert_sql.count("?") == len(insert_params)

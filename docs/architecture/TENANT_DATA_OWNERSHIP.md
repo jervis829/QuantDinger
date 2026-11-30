@@ -1,6 +1,6 @@
 # Tenant data ownership inventory
 
-Status: **v1, steps 1-7 of the tenancy rollout** (QuantDinger 5.6.1).
+Status: **v1, steps 1-8 of the tenancy rollout** (QuantDinger 5.6.1).
 Scope: every durable table in `migrations/init.sql`, every human/agent API
 surface, and every background worker. This is the checklist the migration
 follows; update a row when its domain is migrated.
@@ -157,6 +157,7 @@ Banking-shaped domains go last because a mistake there moves money.
    runtime reads these; requires the worker checklist in section 4.
    **Migrated in this change.** Strategy history cascades from the definition.
 4. **backtests, factor research, universes/research artifacts** - read-mostly.
+   **Migrated in this change.** Runs are team knowledge; children follow.
 5. **portfolio, positions, alerts, rebalance** - read-heavy, order-adjacent.
 6. **`P` domains** (credentials, billing, referrals, MFA, agent tokens) -
    tenant column for reporting only; access stays user-scoped.
@@ -176,7 +177,8 @@ Banking-shaped domains go last because a mistake there moves money.
 | `/api/agent/v1/indicators/*` | agent indicator read/write | **Migrated.** Acts in the token owner's tenant; tenancy errors map to the agent envelope. |
 | `/api/strategies/*`, `/api/strategies/executors/*` | strategy CRUD, start/stop, commands | **Migrated.** `@tenant_required()`; teammates share a strategy, its history and its control. |
 | `/api/strategies/review-report*`, `/api/strategy-evolution/*` | review and parameter search | **Migrated.** Reads script sources through the owner's tenant. |
-| `/api/backtest/jobs`, `/api/backtest/run` | research jobs | **Migrated** for source resolution; run rows stay **D** until step 8. |
+| `/api/backtest/*` | backtest jobs, runs, cancellation | **Migrated.** Runs are tenant-scoped; a teammate's successful run counts as a cache hit. |
+| `/api/factors/*`, `/api/factor-research/*` | custom factors, research runs | **Migrated.** Authored factors are shared; versions follow the factor. |
 | `/api/backtest/*`, `/api/factors/*` | research jobs | Pending (step 4) |
 | `/api/portfolio/*`, `/api/account/*`, broker adapters | positions, orders | Pending (step 5) |
 | `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | Pending (step 6, **P** semantics) |
@@ -251,7 +253,7 @@ supply a tenant. Background work uses `bind_tenant_context(...)` and never
 | `strategy-evaluator-worker` | S: leases, inbox; D: strategies | Leases stay global (**S**); business reads bind tenant. Step 3. |
 | `kafka-audit-worker` | S: events | No tenant filtering; validate `tenant_id` presence in event contracts. |
 | `scheduler-worker` | D: portfolio, deployment, payments | Bind tenant per schedule row. Step 5. |
-| `celery-worker`: backtest/factor jobs | D: runs, artifacts | Bind the submitter's tenant at execution start. Step 4. |
+| `celery-worker`: backtest/factor jobs | D: runs, artifacts | Bind the submitter's tenant at execution start; a run persists under `current_tenant_id()`. **Done.** |
 | `celery-worker`: `quantdinger.tasks.expire_tenant_invites` | D: invites | **New.** Global sweep; writes only status transitions. |
 | `celery-worker`: `quantdinger.tasks.backfill_tenant_ownership` | D/P: attribution | **New.** Batched, `SKIP LOCKED`, idempotent. |
 | `portfolio-monitor` | D/P: positions, alerts, watchlist | Watchlist reads already tenant-scoped. Positions in step 5. |

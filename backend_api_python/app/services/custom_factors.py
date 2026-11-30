@@ -18,6 +18,8 @@ from app.services.factors import (
     factor_warmup_bars,
     get_factor_metadata,
 )
+from app.tenancy.context import current_tenant_id
+from app.tenancy.scoping import ownership_scope
 from app.utils.db import get_db_connection
 from app.services.factors.talib_adapter import talib_warmup_bars
 
@@ -357,15 +359,18 @@ def _metadata(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def list_custom_factors(user_id: int) -> list[dict[str, Any]]:
+    # Authored content: shared with the author's team, like indicators and
+    # script sources. Without a tenant this collapses to the author's own rows.
+    clause = ownership_scope(int(user_id))
     with get_db_connection() as db:
         cursor = db.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT * FROM qd_user_factors
-            WHERE user_id = ? AND status = 'active'
+            WHERE {clause.sql} AND status = 'active'
             ORDER BY updated_at DESC, id DESC
             """,
-            (int(user_id),),
+            clause.params,
         )
         rows = cursor.fetchall()
         cursor.close()
@@ -375,11 +380,12 @@ def list_custom_factors(user_id: int) -> list[dict[str, Any]]:
 def get_custom_factor(user_id: int, factor_ref: str | int) -> dict[str, Any]:
     match = _FACTOR_REF.match(str(factor_ref or "").strip())
     factor_id = int(match.group(1)) if match else int(factor_ref)
+    clause = ownership_scope(int(user_id))
     with get_db_connection() as db:
         cursor = db.cursor()
         cursor.execute(
-            "SELECT * FROM qd_user_factors WHERE id = ? AND user_id = ? AND status = 'active'",
-            (factor_id, int(user_id)),
+            f"SELECT * FROM qd_user_factors WHERE id = ? AND {clause.sql} AND status = 'active'",
+            (factor_id, *clause.params),
         )
         row = cursor.fetchone()
         cursor.close()
@@ -410,14 +416,14 @@ def save_custom_factor(user_id: int, payload: Mapping[str, Any]) -> dict[str, An
         cursor.execute(
             """
             INSERT INTO qd_user_factors (
-                user_id, name, description, category, direction_hint, expression,
+                user_id, tenant_id, name, description, category, direction_hint, expression,
                 default_params, parameter_schema, required_fields, dependencies,
                 warmup_bars, version, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?, 1, 'active')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?, 1, 'active')
             RETURNING id
             """,
             (
-                int(user_id), name, description, category, direction, expression,
+                int(user_id), current_tenant_id(), name, description, category, direction, expression,
                 json.dumps(default_params), json.dumps(schema),
                 json.dumps(list(analysis.required_fields)),
                 json.dumps(list(analysis.dependencies)), analysis.warmup_bars,
@@ -428,11 +434,11 @@ def save_custom_factor(user_id: int, payload: Mapping[str, Any]) -> dict[str, An
         cursor.execute(
             """
             INSERT INTO qd_user_factor_versions (
-                factor_id, user_id, version_no, expression, metadata
-            ) VALUES (?, ?, 1, ?, ?::jsonb)
+                factor_id, user_id, tenant_id, version_no, expression, metadata
+            ) VALUES (?, ?, ?, 1, ?, ?::jsonb)
             """,
             (
-                factor_id, int(user_id), expression,
+                factor_id, int(user_id), current_tenant_id(), expression,
                 json.dumps({
                     "name": name,
                     "description": description,
@@ -453,9 +459,11 @@ def save_custom_factor(user_id: int, payload: Mapping[str, Any]) -> dict[str, An
 def archive_custom_factor(user_id: int, factor_id: int) -> None:
     with get_db_connection() as db:
         cursor = db.cursor()
+        archive_scope = ownership_scope(int(user_id))
         cursor.execute(
-            "UPDATE qd_user_factors SET status = 'archived', updated_at = NOW() WHERE id = ? AND user_id = ?",
-            (int(factor_id), int(user_id)),
+            f"UPDATE qd_user_factors SET status = 'archived', updated_at = NOW() "
+            f"WHERE id = ? AND {archive_scope.sql}",
+            (int(factor_id), *archive_scope.params),
         )
         if cursor.rowcount != 1:
             raise CustomFactorError("factor.customNotFound")
