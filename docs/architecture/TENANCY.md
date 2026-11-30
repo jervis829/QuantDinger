@@ -105,8 +105,8 @@ a worker with `bind_tenant_context(...)`.
 | 6 | Indicators, AI workspace, script sources (`20261130_tenant_authoring_scoping.sql`) | **Done** |
 | 7 | Strategies and the trading runtime (`20261130_tenant_strategy_scoping.sql`) | **Done** |
 | 8 | Backtests, factor research (`20261130_tenant_research_scoping.sql`) | **Done** |
-| 9 | Portfolio, positions, alerts | Next |
-| 10 | `P` domains: credentials, billing, referrals, agent tokens | Planned |
+| 9 | Portfolio, positions, alerts (`20261130_tenant_portfolio_scoping.sql`) | **Done** |
+| 10 | `P` domains: credentials, billing, referrals, agent tokens (`20261130_tenant_private_scoping.sql`) | **Done** |
 
 Each step keeps the system runnable: new columns are additive and nullable,
 read paths accept both attributed and unattributed rows, and no step rewrites

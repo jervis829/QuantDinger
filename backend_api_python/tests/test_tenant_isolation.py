@@ -865,3 +865,85 @@ def test_custom_factor_stamps_the_acting_tenant(monkeypatch):
     assert "tenant_id" in insert_sql.split("VALUES")[0]
     assert insert_params[0] == 3 and insert_params[1] == 11
     assert insert_sql.count("?") == len(insert_params)
+
+
+# --------------------------------------------------------------------------- #
+# Step 9: portfolio, positions, alerts
+# --------------------------------------------------------------------------- #
+
+
+from pathlib import Path  # noqa: E402  (used by the step-9 tests below)
+
+
+def test_manual_positions_route_is_scoped_and_decorated():
+    """The route must resolve a tenant, not just an owner."""
+    from app.routes import portfolio as portfolio_routes
+
+    view = portfolio_routes.get_positions
+    assert getattr(view, "__wrapped__", None) is not None, "expected decorators"
+    source = Path(portfolio_routes.__file__).read_text(encoding="utf-8")
+    assert "@tenant_required()" in source
+    assert "user_id = g.user_id" in source  # still the acting owner for new rows
+
+
+def test_portfolio_scope_uses_the_tenant_when_bound(monkeypatch):
+    from flask import Flask
+    from app.routes import portfolio as portfolio_routes
+
+    app = Flask(__name__)
+    with app.test_request_context("/api/portfolio/positions"):
+        g.user_id = 3
+        with ctx.bind_tenant_context(_tenant(11, user_id=3)):
+            clause = portfolio_routes._scope()
+        assert "tenant_id = ?" in clause.sql
+        assert clause.params == (11, 3)
+
+        with ctx.bind_tenant_context(None):
+            clause = portfolio_routes._scope()
+        assert "tenant_id" not in clause.sql
+        assert clause.params == (3,)
+
+
+def test_portfolio_insert_stamps_the_tenant(monkeypatch):
+    from pathlib import Path as _Path
+
+    source = _Path(
+        __import__("app.routes.portfolio", fromlist=["x"]).__file__
+    ).read_text(encoding="utf-8")
+    assert "INSERT INTO qd_manual_positions" in source
+    insert = source.split("INSERT INTO qd_manual_positions", 1)[1].split('"""', 1)[0]
+    assert "tenant_id" in insert.split("VALUES")[0]
+    assert "current_tenant_id()" in source
+
+
+def test_monitor_positions_are_scoped_for_the_monitor_owner(monkeypatch):
+    """The monitor worker reads the book of one owner, never of everyone."""
+    from app.services import portfolio_monitor
+
+    captured = []
+
+    class _TrackingCursor(_Cursor):
+        def execute(self, sql, params=None):
+            captured.append((" ".join(str(sql).split()), params))
+            return super().execute(sql, params)
+
+    cursor = _TrackingCursor(responses=[[]])
+    monkeypatch.setattr(portfolio_monitor, "get_db_connection", lambda: _Connection(cursor))
+
+    with ctx.bind_tenant_context(None):
+        portfolio_monitor._get_positions_for_monitor([1, 2], user_id=7)
+
+    sql, params = captured[0]
+    assert "tenant_id" not in sql
+    assert "user_id = ?" in sql
+    assert list(params) == [7, 1, 2]
+
+    captured.clear()
+    cursor = _TrackingCursor(responses=[[]])
+    monkeypatch.setattr(portfolio_monitor, "get_db_connection", lambda: _Connection(cursor))
+    with ctx.bind_tenant_context(_tenant(11, user_id=7)):
+        portfolio_monitor._get_positions_for_monitor([1, 2], user_id=7)
+
+    sql, params = captured[0]
+    assert "tenant_id = ?" in sql
+    assert list(params) == [11, 7, 1, 2]

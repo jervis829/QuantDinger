@@ -474,6 +474,18 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 baseline_column="tenant_id",
             )
             _apply_migration_component(
+                conn, logger, name="tenant-portfolio-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_portfolio_scoping.sql",
+                baseline_table="qd_manual_positions",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-private-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_private_scoping.sql",
+                baseline_table="qd_exchange_credentials",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
                 conn,
                 logger,
                 name="market-symbols-master",

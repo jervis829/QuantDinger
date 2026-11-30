@@ -12,6 +12,9 @@ import threading
 
 from app.utils.logger import get_logger
 from app.utils.db import get_db_connection
+from app.tenancy.context import current_tenant_id
+from app.tenancy.decorators import tenant_required
+from app.tenancy.scoping import ownership_scope
 from app.utils.auth import login_required
 from app.services.portfolio.positions import (
     empty_portfolio_summary,
@@ -75,27 +78,38 @@ def _safe_json_loads(value, default=None):
     return default
 
 
+def _scope(alias: str = ""):
+    """Ownership predicate for the manual-tracking tables.
+
+    These rows are the user's own book, shared with their team: a member sees
+    the team's positions and alerts. Without a tenant the predicate collapses to
+    the owner, which is exactly the pre-tenancy behaviour.
+    """
+    return ownership_scope(int(g.user_id), alias)
+
+
 # ==================== Position CRUD ====================
 
 @portfolio_blp.route('/positions', methods=['GET'])
 @login_required
+@tenant_required()
 def get_positions():
     """Get all manual positions with current prices for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         # Check if force refresh (skip cache)
         force_refresh = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
         
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+f"""
                 SELECT id, market, symbol, name, side, quantity, entry_price, entry_time, notes, tags, group_name, created_at, updated_at
                 FROM qd_manual_positions
-                WHERE user_id = ?
+                WHERE {clause.sql}
                 ORDER BY id DESC
                 """,
-                (user_id,)
+                clause.params
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -148,10 +162,12 @@ def get_positions():
 
 @portfolio_blp.route('/positions', methods=['POST'])
 @login_required
+@tenant_required()
 def add_position():
     """Add a new manual position for the current user."""
     try:
         user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         market = (data.get('market') or '').strip()
         symbol = _normalize_symbol(data.get('symbol'))
@@ -194,16 +210,16 @@ def add_position():
             # Delete any existing positions for this symbol (regardless of side),
             # ensuring only one position per symbol per user per group.
             cur.execute(
-                "DELETE FROM qd_manual_positions WHERE user_id = ? AND market = ? AND symbol = ? AND group_name = ?",
-                (user_id, market, symbol, group_name)
+                f"DELETE FROM qd_manual_positions WHERE {clause.sql} AND market = ? AND symbol = ? AND group_name = ?",
+                (*clause.params, market, symbol, group_name)
             )
             cur.execute(
                 """
                 INSERT INTO qd_manual_positions 
-                (user_id, market, symbol, name, side, quantity, entry_price, entry_time, notes, tags, group_name, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                (user_id, tenant_id, market, symbol, name, side, quantity, entry_price, entry_time, notes, tags, group_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
                 """,
-                (user_id, market, symbol, name, side, quantity, entry_price, entry_time, notes, tags_json, group_name)
+                (user_id, current_tenant_id(), market, symbol, name, side, quantity, entry_price, entry_time, notes, tags_json, group_name)
             )
             position_id = cur.lastrowid
             db.commit()
@@ -218,10 +234,11 @@ def add_position():
 
 @portfolio_blp.route('/positions/<int:position_id>', methods=['PUT'])
 @login_required
+@tenant_required()
 def update_position(position_id):
     """Update an existing position for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         
         updates = []
@@ -267,12 +284,12 @@ def update_position(position_id):
         
         updates.append('updated_at = NOW()')
         params.append(position_id)
-        params.append(user_id)
-        
+        params.extend(clause.params)
+
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                f"UPDATE qd_manual_positions SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+                f"UPDATE qd_manual_positions SET {', '.join(updates)} WHERE id = ? AND {clause.sql}",
                 params
             )
             db.commit()
@@ -287,15 +304,16 @@ def update_position(position_id):
 
 @portfolio_blp.route('/positions/<int:position_id>', methods=['DELETE'])
 @login_required
+@tenant_required()
 def delete_position(position_id):
     """Delete a position for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                "DELETE FROM qd_manual_positions WHERE id = ? AND user_id = ?",
-                (position_id, user_id)
+                f"DELETE FROM qd_manual_positions WHERE id = ? AND {clause.sql}",
+                (position_id, *clause.params)
             )
             db.commit()
             cur.close()
@@ -309,22 +327,23 @@ def delete_position(position_id):
 
 @portfolio_blp.route('/summary', methods=['GET'])
 @login_required
+@tenant_required()
 def get_portfolio_summary():
     """Get portfolio summary with total value, PnL, and market distribution for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         # Check if force refresh
         force_refresh = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
         
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+f"""
                 SELECT id, market, symbol, side, quantity, entry_price
                 FROM qd_manual_positions
-                WHERE user_id = ?
+                WHERE {clause.sql}
                 """,
-                (user_id,)
+                clause.params
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -356,21 +375,22 @@ def get_portfolio_summary():
 
 @portfolio_blp.route('/monitors', methods=['GET'])
 @login_required
+@tenant_required()
 def get_monitors():
     """Get all position monitors for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+f"""
                 SELECT id, name, position_ids, monitor_type, config, notification_config, 
                        is_active, last_run_at, next_run_at, last_result, run_count, created_at, updated_at
                 FROM qd_position_monitors
-                WHERE user_id = ?
+                WHERE {clause.sql}
                 ORDER BY id DESC
                 """,
-                (user_id,)
+                clause.params
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -402,6 +422,7 @@ def get_monitors():
 
 @portfolio_blp.route('/monitors', methods=['POST'])
 @login_required
+@tenant_required()
 def add_monitor():
     """Add a new position monitor for the current user."""
     try:
@@ -477,10 +498,12 @@ def add_monitor():
 
 @portfolio_blp.route('/monitors/<int:monitor_id>', methods=['PUT'])
 @login_required
+@tenant_required()
 def update_monitor(monitor_id):
     """Update an existing monitor for the current user."""
     try:
         user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         
         updates = []
@@ -533,7 +556,7 @@ def update_monitor(monitor_id):
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                f"UPDATE qd_position_monitors SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+                f"UPDATE qd_position_monitors SET {', '.join(updates)} WHERE id = ? AND {clause.sql}",
                 params
             )
             db.commit()
@@ -548,15 +571,16 @@ def update_monitor(monitor_id):
 
 @portfolio_blp.route('/monitors/<int:monitor_id>', methods=['DELETE'])
 @login_required
+@tenant_required()
 def delete_monitor(monitor_id):
     """Delete a monitor for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                "DELETE FROM qd_position_monitors WHERE id = ? AND user_id = ?",
-                (monitor_id, user_id)
+                f"DELETE FROM qd_position_monitors WHERE id = ? AND {clause.sql}",
+                (monitor_id, *clause.params)
             )
             db.commit()
             cur.close()
@@ -570,6 +594,7 @@ def delete_monitor(monitor_id):
 
 @portfolio_blp.route('/monitors/<int:monitor_id>/run', methods=['POST'])
 @login_required
+@tenant_required()
 def run_monitor_now(monitor_id):
     """Manually trigger a monitor to run immediately.
     
@@ -635,14 +660,15 @@ def run_monitor_now(monitor_id):
 
 @portfolio_blp.route('/alerts', methods=['GET'])
 @login_required
+@tenant_required()
 def get_alerts():
     """Get all position alerts for the current user."""
     try:
-        user_id = g.user_id
+        alert_clause = _scope("a")
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+f"""
                 SELECT a.id, a.position_id, a.market, a.symbol, a.alert_type, a.threshold,
                        a.notification_config, a.is_active, a.is_triggered, a.last_triggered_at,
                        a.trigger_count, a.repeat_interval, a.notes, a.created_at, a.updated_at,
@@ -650,10 +676,10 @@ def get_alerts():
                 FROM qd_position_alerts a
                 LEFT JOIN qd_manual_positions p
                   ON a.position_id = p.id AND a.user_id = p.user_id
-                WHERE a.user_id = ?
+                WHERE {alert_clause.sql}
                 ORDER BY a.id DESC
                 """,
-                (user_id,)
+                alert_clause.params
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -689,10 +715,12 @@ def get_alerts():
 
 @portfolio_blp.route('/alerts', methods=['POST'])
 @login_required
+@tenant_required()
 def add_alert():
     """Add a new position alert for the current user."""
     try:
         user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         position_id = data.get('position_id')  # Can be None for symbol-level alerts
         market = (data.get('market') or '').strip()
@@ -714,8 +742,8 @@ def add_alert():
             with get_db_connection() as db:
                 cur = db.cursor()
                 cur.execute(
-                    "SELECT market, symbol FROM qd_manual_positions WHERE id = ? AND user_id = ?",
-                    (position_id, user_id)
+                    f"SELECT market, symbol FROM qd_manual_positions WHERE id = ? AND {clause.sql}",
+                    (position_id, *clause.params)
                 )
                 pos = cur.fetchone()
                 cur.close()
@@ -739,8 +767,8 @@ def add_alert():
             existing_alert_id = None
             if position_id:
                 cur.execute(
-                    "SELECT id FROM qd_position_alerts WHERE position_id = ? AND user_id = ?",
-                    (position_id, user_id)
+                    f"SELECT id FROM qd_position_alerts WHERE position_id = ? AND {clause.sql}",
+                    (position_id, *clause.params)
                 )
                 existing = cur.fetchone()
                 if existing:
@@ -785,10 +813,12 @@ def add_alert():
 
 @portfolio_blp.route('/alerts/<int:alert_id>', methods=['PUT'])
 @login_required
+@tenant_required()
 def update_alert(alert_id):
     """Update an existing alert for the current user."""
     try:
         user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         
         updates = []
@@ -833,7 +863,7 @@ def update_alert(alert_id):
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                f"UPDATE qd_position_alerts SET {', '.join(updates)} WHERE id = ? AND user_id = ?",
+                f"UPDATE qd_position_alerts SET {', '.join(updates)} WHERE id = ? AND {clause.sql}",
                 params
             )
             db.commit()
@@ -848,15 +878,16 @@ def update_alert(alert_id):
 
 @portfolio_blp.route('/alerts/<int:alert_id>', methods=['DELETE'])
 @login_required
+@tenant_required()
 def delete_alert(alert_id):
     """Delete an alert for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                "DELETE FROM qd_position_alerts WHERE id = ? AND user_id = ?",
-                (alert_id, user_id)
+                f"DELETE FROM qd_position_alerts WHERE id = ? AND {clause.sql}",
+                (alert_id, *clause.params)
             )
             db.commit()
             cur.close()
@@ -872,28 +903,29 @@ def delete_alert(alert_id):
 
 @portfolio_blp.route('/groups', methods=['GET'])
 @login_required
+@tenant_required()
 def get_groups():
     """Get list of all groups with position counts for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+f"""
                 SELECT group_name, COUNT(*) as count
                 FROM qd_manual_positions
-                WHERE user_id = ? AND group_name != ''
+                WHERE {clause.sql} AND group_name != ''
                 GROUP BY group_name
                 ORDER BY group_name
                 """,
-                (user_id,)
+                clause.params
             )
             rows = cur.fetchall() or []
             
             # Also get count of ungrouped
             cur.execute(
-                "SELECT COUNT(*) as count FROM qd_manual_positions WHERE user_id = ? AND (group_name IS NULL OR group_name = '')",
-                (user_id,)
+                f"SELECT COUNT(*) as count FROM qd_manual_positions WHERE {clause.sql} AND (group_name IS NULL OR group_name = '')",
+                clause.params
             )
             ungrouped = cur.fetchone()
             cur.close()
@@ -924,10 +956,11 @@ def get_groups():
 
 @portfolio_blp.route('/groups/rename', methods=['POST'])
 @login_required
+@tenant_required()
 def rename_group():
     """Rename a group for the current user."""
     try:
-        user_id = g.user_id
+        clause = _scope()
         data = request.get_json() or {}
         old_name = (data.get('old_name') or '').strip()
         new_name = (data.get('new_name') or '').strip()
@@ -938,8 +971,8 @@ def rename_group():
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                "UPDATE qd_manual_positions SET group_name = ?, updated_at = NOW() WHERE user_id = ? AND group_name = ?",
-                (new_name, user_id, old_name)
+                f"UPDATE qd_manual_positions SET group_name = ?, updated_at = NOW() WHERE {clause.sql} AND group_name = ?",
+                (new_name, *clause.params, old_name)
             )
             db.commit()
             cur.close()

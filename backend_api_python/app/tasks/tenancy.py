@@ -32,6 +32,20 @@ _TENANT_SCOPED_TABLES = (
     ("qd_user_factors", "user_id"),
     ("qd_backtest_runs", "user_id"),
     ("qd_factor_research_runs", "user_id"),
+    ("qd_manual_positions", "user_id"),
+    # `P` domains: attributed to the owner's personal tenant for reporting,
+    # never to a team. Access to all of them stays user-scoped.
+    ("qd_exchange_credentials", "user_id"),
+    ("qd_credits_log", "user_id"),
+    ("qd_mfa_challenges", "user_id"),
+    ("qd_oauth_links", "user_id"),
+    ("qd_agent_tokens", "user_id"),
+    ("qd_indicator_purchases", "buyer_id"),
+    ("qd_referral_reward_accounts", "user_id"),
+    ("qd_referral_reward_ledger", "user_id"),
+    ("qd_referral_withdrawals", "user_id"),
+    ("qd_security_logs", "user_id"),
+    ("qd_membership_orders", "user_id"),
 )
 
 

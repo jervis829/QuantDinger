@@ -1,6 +1,6 @@
 # Tenant data ownership inventory
 
-Status: **v1, steps 1-8 of the tenancy rollout** (QuantDinger 5.6.1).
+Status: **v1, rollout complete - steps 1-10** (QuantDinger 5.6.1).
 Scope: every durable table in `migrations/init.sql`, every human/agent API
 surface, and every background worker. This is the checklist the migration
 follows; update a row when its domain is migrated.
@@ -159,10 +159,12 @@ Banking-shaped domains go last because a mistake there moves money.
 4. **backtests, factor research, universes/research artifacts** - read-mostly.
    **Migrated in this change.** Runs are team knowledge; children follow.
 5. **portfolio, positions, alerts, rebalance** - read-heavy, order-adjacent.
+   **Migrated in this change.** Execution state stays credential-keyed.
 6. **`P` domains** (credentials, billing, referrals, MFA, agent tokens) -
    tenant column for reporting only; access stays user-scoped.
+   **Migrated in this change.** Attributed to the personal tenant, never a team.
 7. **`S` domains** - never tenant-scoped; only audited for accidental `user_id`
-   leakage into responses.
+   leakage into responses. **Audited in this change**; see below.
 
 ## 3. API surface inventory
 
@@ -180,8 +182,9 @@ Banking-shaped domains go last because a mistake there moves money.
 | `/api/backtest/*` | backtest jobs, runs, cancellation | **Migrated.** Runs are tenant-scoped; a teammate's successful run counts as a cache hit. |
 | `/api/factors/*`, `/api/factor-research/*` | custom factors, research runs | **Migrated.** Authored factors are shared; versions follow the factor. |
 | `/api/backtest/*`, `/api/factors/*` | research jobs | Pending (step 4) |
-| `/api/portfolio/*`, `/api/account/*`, broker adapters | positions, orders | Pending (step 5) |
-| `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | Pending (step 6, **P** semantics) |
+| `/api/portfolio/*` | manual positions, monitors, alerts, groups | **Migrated.** `@tenant_required()`; the team book is shared, execution state is not. |
+| `/api/account/*`, broker adapters | credentials, positions, orders | **Attributed only.** `P` semantics: the column exists for reporting, access stays user-scoped. |
+| `/api/billing/*`, `/api/credentials/*`, `/api/users/*` | money and identity | **`P` domains.** Attributed to the personal tenant; every read is `user_id`-scoped. |
 | `/api/admin/*`, `/api/users/*` | platform admin | **Not tenant-scoped by design.** Platform role != tenant membership. |
 
 ### Authoring visibility tiers
@@ -209,6 +212,32 @@ documentation. They carry `tenant_id` for attribution only.
 Re-homing a row into a team cascades: the authoring migration re-points version
 history at the indicator's tenant, so a teammate who can read the code can also
 read its revisions. A purchase never cascades.
+
+### `P` and `S` domains (steps 9-10)
+
+Two kinds of table never become team property, and the migration keeps them
+that way on purpose.
+
+**`P` - personal.** Credentials, money, identity, security. They gain a
+`tenant_id` for one reason only: so the ownership report can say "every row has
+an owner". That column is written to the owner's **personal** tenant even when
+the owner runs a team, every read stays scoped to `user_id`, and the reference
+is `ON DELETE SET NULL` so deleting a tenant can never delete a credential. In
+the report their `private_rows` equals `total_rows`: a drop there is a bug.
+
+**`S` - shared.** Leases, queues, heartbeats, idempotency keys, runtime state.
+They get no column at all. Scoping a lease table by tenant would let two
+teammates hold the same runtime lease, which is worse than the leak it would
+pretend to prevent. The audit rule is narrower: an `S` table may reach a
+response only as an aggregate. `/api/health/...` groups worker heartbeats by
+role and returns counts - never a `user_id` - and the schema tests pin both
+that and the absence of `tenant_id` from every tenancy migration.
+
+Execution state (`qd_quick_trades`, `qd_position_reservations`, pending orders,
+live-order bindings) sits between the two: it belongs to a *credential*, so it
+follows the strategy or credential row rather than gaining a predicate of its
+own. Two teammates sharing a team do not share one exchange API key, so they
+must not share its order book either.
 
 ### Strategy ownership and the runtime
 

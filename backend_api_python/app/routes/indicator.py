@@ -704,6 +704,7 @@ def delete_indicator():
 
 @indicator_blp.route("/getIndicatorParams", methods=["GET"])
 @login_required
+@tenant_required()
 def get_indicator_params():
     """
     Return declared `# @param` fields for an indicator.
@@ -740,7 +741,9 @@ def get_indicator_params():
         if params is None:
             return jsonify({"code": 0, "msg": "indicator_not_found", "data": None}), 404
         return jsonify({"code": 1, "msg": "success", "data": params})
-        
+
+    except TenantError as exc:
+        return jsonify({"code": 0, "msg": exc.code, "data": None}), exc.status_code
     except Exception as e:
         logger.error(f"get_indicator_params failed: {str(e)}", exc_info=True)
         return jsonify({"code": 0, "msg": str(e), "data": None}), 500

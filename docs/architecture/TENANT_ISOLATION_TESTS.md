@@ -100,7 +100,9 @@ The gate fails the release when any of these change without an updated test:
 - a service listed in the inventory as migrated (`watchlist.py`,
   `universe.py`, `indicator_workspace.py`, `indicator_versions.py`,
   `indicator_params.py`, `indicator_ai_workspace.py`,
-  `strategy_ai_workspace.py`, `script_source.py`, `strategy.py`)
+  `strategy_ai_workspace.py`, `script_source.py`, `strategy.py`,
+  `custom_factors.py`, `strategy_v2/storage.py`, `portfolio_monitor.py`,
+  `routes/portfolio.py`)
 
 ## 7. Live PostgreSQL procedure (L5)
 
@@ -108,10 +110,12 @@ Mirrors `tests/integration/check_agent_billing_postgres.py`:
 
 1. Create schema `qd_tenancy_test_<uuid>`; set `search_path`.
 2. Apply `init.sql` and every tenancy migration, in registration order
-   (organizations, resource scoping, authoring, strategy scoping).
+   (organizations, resource, authoring, strategy, research, portfolio,
+   private).
 3. Insert the fixture users/tenants/memberships above, including one tenant
-   indicator, one purchase, one script source, one marketplace copy and one
-   strategy per user with history rows.
+   indicator, one purchase, one script source, one marketplace copy, one
+   strategy per user with history, one backtest, one factor and one manual
+   position with an alert, plus private rows (a credential, a credits entry).
 4. Run the matrix with real `PostgresCursor` (placeholder conversion included).
 5. Assert `qd_tenant_attribution_v` shows zero unattributed rows after the
    backfill task runs, and that the `private_rows` column counts licences
@@ -120,4 +124,5 @@ Mirrors `tests/integration/check_agent_billing_postgres.py`:
 
 The script is `tests/integration/check_tenancy_postgres.py`. It also proves the
 cascade rules: moving an indicator or a strategy into a team drags its version
-history / logs along, while a purchase never moves.
+history / logs / rebalance plans along, while a purchase never moves and a
+credential never follows the team.

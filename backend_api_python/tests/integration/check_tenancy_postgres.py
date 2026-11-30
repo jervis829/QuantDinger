@@ -282,6 +282,317 @@ CREATE TABLE qd_factor_research_runs (
     created_at TIMESTAMP DEFAULT NOW()
 );
 
+CREATE TABLE qd_manual_positions (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    market VARCHAR(50) NOT NULL,
+    symbol VARCHAR(50) NOT NULL,
+    side VARCHAR(10) DEFAULT 'long',
+    quantity DECIMAL(20,8) NOT NULL DEFAULT 0,
+    entry_price DECIMAL(20,8) NOT NULL DEFAULT 0,
+    group_name VARCHAR(100) DEFAULT ''
+);
+CREATE TABLE qd_position_alerts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    position_id INTEGER,
+    alert_type VARCHAR(30) NOT NULL,
+    threshold DECIMAL(20,8) NOT NULL DEFAULT 0,
+    is_active INTEGER DEFAULT 1
+);
+CREATE TABLE qd_position_monitors (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+    name VARCHAR(100) DEFAULT '',
+    monitor_type VARCHAR(20) DEFAULT 'ai',
+    is_active INTEGER DEFAULT 1
+);
+CREATE TABLE qd_portfolio_rebalance_plans (
+    plan_id VARCHAR(36) PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    strategy_id INTEGER REFERENCES qd_strategies_trading(id) ON DELETE SET NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'planned'
+);
+CREATE TABLE qd_portfolio_rebalance_orders (
+    id BIGSERIAL PRIMARY KEY,
+    plan_id VARCHAR(36) NOT NULL REFERENCES qd_portfolio_rebalance_plans(plan_id) ON DELETE CASCADE,
+    symbol VARCHAR(80) NOT NULL,
+    side VARCHAR(10) NOT NULL
+);
+
+CREATE TABLE qd_exchange_credentials (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    exchange_id VARCHAR(40) NOT NULL DEFAULT '',
+    api_key VARCHAR(255) NOT NULL DEFAULT ''
+);
+CREATE TABLE qd_credits_log (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    amount DECIMAL(20,8) NOT NULL DEFAULT 0,
+    action VARCHAR(64) NOT NULL DEFAULT ''
+);
+CREATE TABLE qd_mfa_challenges (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    challenge_hash VARCHAR(128) NOT NULL DEFAULT ''
+);
+CREATE TABLE qd_oauth_links (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES qd_users(id) ON DELETE CASCADE,
+    provider VARCHAR(32) NOT NULL DEFAULT '',
+    provider_user_id VARCHAR(128) NOT NULL DEFAULT ''
+);
+
+-- Private-domain stubs: the migration touches all of them, so the
+-- isolated schema needs their real shape (FKs to other fixtures dropped).
+CREATE TABLE IF NOT EXISTS qd_agent_tokens (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    name VARCHAR(80) NOT NULL,
+    token_prefix VARCHAR(24) NOT NULL,           -- e.g. "qd_agent_AbCdEf12" (shown to humans/audit only)
+    token_hash VARCHAR(128) NOT NULL,            -- sha256(token) hex
+    scopes TEXT NOT NULL DEFAULT 'R',            -- comma-separated subset of R,W,B,N,C,T
+    markets TEXT NOT NULL DEFAULT '*',           -- comma-separated allowlist or '*'
+    instruments TEXT NOT NULL DEFAULT '*',       -- comma-separated allowlist or '*'
+    paper_only BOOLEAN NOT NULL DEFAULT TRUE,    -- T-class always starts paper-only
+    rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+    max_order_notional DECIMAL(24,8) NOT NULL DEFAULT 1000,
+    max_daily_notional DECIMAL(24,8) NOT NULL DEFAULT 5000,
+    status VARCHAR(20) NOT NULL DEFAULT 'active',-- active/revoked/expired
+    expires_at TIMESTAMP,
+    last_used_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_agent_audit (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    agent_token_id INTEGER,
+    agent_name VARCHAR(80),
+    route VARCHAR(160) NOT NULL,
+    method VARCHAR(8) NOT NULL,
+    scope_class VARCHAR(4) NOT NULL,             -- R / W / B / N / C / T
+    status_code INTEGER NOT NULL,
+    idempotency_key VARCHAR(120),
+    request_summary JSONB,                       -- redacted (no secrets)
+    response_summary JSONB,
+    duration_ms INTEGER,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_agent_jobs (
+    id BIGSERIAL PRIMARY KEY,
+    job_id VARCHAR(40) NOT NULL UNIQUE,          -- public id (uuid4 hex)
+    user_id INTEGER NOT NULL,
+    agent_token_id INTEGER NULL,
+    kind VARCHAR(40) NOT NULL,                   -- backtest
+    status VARCHAR(20) NOT NULL DEFAULT 'queued',-- queued/running/succeeded/failed/cancelled
+    request JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result JSONB,
+    error TEXT,
+    progress JSONB,
+    idempotency_key VARCHAR(120),
+    created_at TIMESTAMP DEFAULT NOW(),
+    started_at TIMESTAMP,
+    finished_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS qd_agent_notional_reservations (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    agent_token_id INTEGER NOT NULL,
+    idempotency_key VARCHAR(120) NOT NULL,
+    notional DECIMAL(24,8) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'reserved',
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(agent_token_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS qd_agent_paper_orders (
+    id BIGSERIAL PRIMARY KEY,
+    order_uid VARCHAR(40) NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL,
+    agent_token_id INTEGER NULL,
+    market VARCHAR(40) NOT NULL,
+    symbol VARCHAR(60) NOT NULL,
+    side VARCHAR(8) NOT NULL,                    -- buy / sell
+    order_type VARCHAR(16) NOT NULL DEFAULT 'market',
+    qty DECIMAL(28,10) NOT NULL,
+    limit_price DECIMAL(28,10),
+    fill_price DECIMAL(28,10),
+    fill_value DECIMAL(28,10),
+    status VARCHAR(16) NOT NULL DEFAULT 'filled',-- filled / cancelled / rejected
+    note TEXT,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_credits_log (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    action VARCHAR(50) NOT NULL,            -- recharge/consume/refund/admin_adjust/vip_grant
+    amount DECIMAL(20,2) NOT NULL,
+    balance_after DECIMAL(20,2) NOT NULL,   -- 鍙樺姩鍚庝綑棰?
+    feature VARCHAR(50) DEFAULT '',          -- 娑堣垂鐨勫姛鑳斤細ai_analysis/strategy_run/backtest 绛?
+    reference_id VARCHAR(100) DEFAULT '',
+    remark TEXT DEFAULT '',                  -- 澶囨敞
+    operator_id INTEGER,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_exchange_credentials (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL DEFAULT 1,
+    name VARCHAR(100) DEFAULT '',
+    exchange_id VARCHAR(50) NOT NULL,
+    api_key_hint VARCHAR(50) DEFAULT '',
+    encrypted_config TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_membership_orders (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    plan VARCHAR(64) NOT NULL,
+    price_usd DECIMAL(10,2) DEFAULT 0,
+    status VARCHAR(20) DEFAULT 'paid',
+    created_at TIMESTAMP DEFAULT NOW(),
+    paid_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS qd_membership_fulfillments (
+    provider_ref VARCHAR(255) PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    plan VARCHAR(64) NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_mfa_challenges (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    challenge_hash VARCHAR(128) UNIQUE NOT NULL,
+    reason VARCHAR(50) DEFAULT 'risk_login',
+    ip_address VARCHAR(45),
+    user_agent TEXT,
+    attempts INTEGER DEFAULT 0,
+    expires_at TIMESTAMP NOT NULL,
+    consumed_at TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_oauth_links (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER,
+    provider VARCHAR(20) NOT NULL,          -- 'google' or 'github'
+    provider_user_id VARCHAR(100) NOT NULL,
+    provider_email VARCHAR(100),
+    provider_name VARCHAR(100),
+    provider_avatar VARCHAR(255),
+    access_token TEXT,
+    refresh_token TEXT,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(provider, provider_user_id)
+);
+CREATE TABLE IF NOT EXISTS qd_referral_reward_accounts (
+    user_id INTEGER PRIMARY KEY,
+    available_balance DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_reward_balance DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_withdrawal_balance DECIMAL(20,2) NOT NULL DEFAULT 0,
+    lifetime_earned DECIMAL(20,2) NOT NULL DEFAULT 0,
+    lifetime_paid DECIMAL(20,2) NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_referral_reward_ledger (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    action VARCHAR(40) NOT NULL,
+    amount DECIMAL(20,2) NOT NULL,
+    available_delta DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_reward_delta DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_withdrawal_delta DECIMAL(20,2) NOT NULL DEFAULT 0,
+    available_balance_after DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_reward_balance_after DECIMAL(20,2) NOT NULL DEFAULT 0,
+    pending_withdrawal_balance_after DECIMAL(20,2) NOT NULL DEFAULT 0,
+    source_key VARCHAR(255) UNIQUE,
+    source_user_id INTEGER NULL,
+    source_order_ref VARCHAR(255) NOT NULL DEFAULT '',
+    plan_code VARCHAR(64) NOT NULL DEFAULT '',
+    reward_level INTEGER,
+    reward_rate DECIMAL(8,4),
+    status VARCHAR(20) NOT NULL DEFAULT 'posted',
+    available_at TIMESTAMP,
+    withdrawal_id INTEGER NULL,
+    remark TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_referral_withdrawals (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    currency VARCHAR(10) NOT NULL,
+    chain VARCHAR(20) NOT NULL,
+    address VARCHAR(160) NOT NULL,
+    amount DECIMAL(20,2) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    tx_hash VARCHAR(160) NOT NULL DEFAULT '',
+    review_note TEXT NOT NULL DEFAULT '',
+    operator_id INTEGER NULL,
+    reviewed_at TIMESTAMP,
+    paid_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_security_logs (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER,
+    action VARCHAR(50) NOT NULL,            -- login/logout/register/reset_password/oauth_login/etc
+    ip_address VARCHAR(45),
+    user_agent TEXT,
+    details TEXT,                           -- JSON with additional info
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_indicator_comments (
+    id SERIAL PRIMARY KEY,
+    indicator_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    rating INTEGER DEFAULT 5 CHECK (rating >= 1 AND rating <= 5),
+    content TEXT DEFAULT '',
+    parent_id INTEGER,
+    is_deleted INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_indicator_purchases (
+    id SERIAL PRIMARY KEY,
+    indicator_id INTEGER NOT NULL,
+    buyer_id INTEGER NOT NULL,
+    seller_id INTEGER NOT NULL,
+    price DECIMAL(10,2) NOT NULL DEFAULT 0,
+    gross_price DECIMAL(10,2),
+    platform_fee DECIMAL(10,2) DEFAULT 0,
+    seller_amount DECIMAL(10,2),
+    fee_rate DECIMAL(10,6) DEFAULT 0,
+    asset_name_snapshot VARCHAR(255),
+    asset_description_snapshot TEXT,
+    asset_code_snapshot TEXT,
+    asset_type_snapshot VARCHAR(32),
+    asset_preview_image_snapshot VARCHAR(500),
+    asset_is_encrypted_snapshot INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE(indicator_id, buyer_id)
+);
+CREATE TABLE IF NOT EXISTS qd_fundamental_sync_jobs (
+    id BIGSERIAL PRIMARY KEY,
+    universe_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    mode VARCHAR(20) NOT NULL CHECK (mode IN ('history', 'current')),
+    status VARCHAR(20) NOT NULL DEFAULT 'queued',
+    fields_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS qd_fundamental_sync_schedules (
+    id BIGSERIAL PRIMARY KEY,
+    universe_id BIGINT NOT NULL UNIQUE,
+    user_id BIGINT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    mode VARCHAR(20) NOT NULL DEFAULT 'history',
+    fields_json JSONB NOT NULL DEFAULT '["revenue", "net_income", "net_income_ttm", "book_value", "shareholder_equity", "total_debt", "free_cash_flow", "shares_outstanding", "market_cap", "pe_ratio", "pb_ratio", "return_on_equity", "revenue_growth", "debt_to_equity"]'::jsonb,
+    next_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 -- Fixtures: alice=1, bob=2, carol=3, dave=4, platform admin=9
 INSERT INTO qd_users (username, password_hash, email, role) VALUES
     ('alice', 'x', 'alice@example.com', 'user'),
@@ -326,6 +637,21 @@ INSERT INTO qd_backtest_runs (user_id, source_id) VALUES (1, 1), (2, 2);
 INSERT INTO qd_backtest_trades (run_id, user_id) SELECT id, user_id FROM qd_backtest_runs;
 INSERT INTO qd_backtest_equity_points (run_id, point_index) SELECT id, 0 FROM qd_backtest_runs;
 INSERT INTO qd_factor_research_runs (user_id, factor_id) VALUES (1, 'f1'), (2, 'f2');
+-- Legacy book: one manual position, alert and monitor per user.
+INSERT INTO qd_manual_positions (user_id, market, symbol) VALUES
+    (1, 'USStock', 'AAPL'), (2, 'USStock', 'MSFT');
+INSERT INTO qd_position_alerts (user_id, position_id, alert_type)
+    SELECT user_id, id, 'price_above' FROM qd_manual_positions;
+INSERT INTO qd_position_monitors (user_id, name)
+    SELECT id, 'monitor' FROM qd_users WHERE id IN (1, 2);
+INSERT INTO qd_portfolio_rebalance_plans (plan_id, user_id, strategy_id)
+    SELECT 'plan-alice', 1, id FROM qd_strategies_trading WHERE strategy_name = 'alice-bot';
+INSERT INTO qd_portfolio_rebalance_orders (plan_id, symbol, side) VALUES ('plan-alice', 'AAPL', 'buy');
+-- Legacy private rows: alice is a team owner, yet her credential stays hers.
+INSERT INTO qd_exchange_credentials (user_id, exchange_id, api_key) VALUES (1, 'binance', 'k1');
+INSERT INTO qd_credits_log (user_id, amount, action) VALUES (1, -10, 'ai_code_gen');
+INSERT INTO qd_mfa_challenges (user_id, challenge_hash) VALUES (1, 'h1');
+INSERT INTO qd_oauth_links (user_id, provider, provider_user_id) VALUES (2, 'github', 'gh-2');
 """
 
 TENANT_SQL = """
@@ -373,6 +699,8 @@ def main() -> int:
             "20261130_tenant_authoring_scoping.sql",
             "20261130_tenant_strategy_scoping.sql",
             "20261130_tenant_research_scoping.sql",
+            "20261130_tenant_portfolio_scoping.sql",
+            "20261130_tenant_private_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
             _ok(f"applied {name}")
@@ -383,6 +711,8 @@ def main() -> int:
             "20261130_tenant_authoring_scoping.sql",
             "20261130_tenant_strategy_scoping.sql",
             "20261130_tenant_research_scoping.sql",
+            "20261130_tenant_portfolio_scoping.sql",
+            "20261130_tenant_private_scoping.sql",
         ):
             cur.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
         _ok("all migrations are re-runnable")
@@ -653,7 +983,80 @@ def main() -> int:
             _fail("another tenant can see the team's backtests")
         _ok("backtests are shared inside the tenant and invisible outside it")
 
-        print("10. attribution report")
+        print("10. portfolio, positions and alerts")
+        for table in ("qd_manual_positions", "qd_position_alerts", "qd_position_monitors"):
+            cur.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE tenant_id IS NULL")
+            if cur.fetchone()["n"] != 0:
+                _fail(f"{table} left unattributed")
+        _ok("the manual book is attributed")
+        # An alert inherits the tenant of the position it watches.
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_position_alerts a"
+            " JOIN qd_manual_positions p ON p.id = a.position_id"
+            " WHERE a.tenant_id IS DISTINCT FROM p.tenant_id"
+        )
+        if cur.fetchone()["n"] != 0:
+            _fail("an alert and its position disagree about the tenant")
+        _ok("alerts and their positions agree on the tenant")
+        # A plan generated for a strategy followed that strategy into the team.
+        # The strategy moved after the first run, so re-apply the migration the
+        # way the ledger does when a component changes.
+        cur.execute(
+            (MIGRATIONS / "20261130_tenant_portfolio_scoping.sql").read_text(encoding="utf-8")
+        )
+        cur.execute("SELECT tenant_id FROM qd_portfolio_rebalance_plans WHERE plan_id = 'plan-alice'")
+        plan_tenant = cur.fetchone()["tenant_id"]
+        if plan_tenant != team:
+            _fail(f"plan did not follow its strategy: {plan_tenant} != {team}")
+        cur.execute("SELECT COUNT(*) AS n FROM qd_portfolio_rebalance_orders WHERE tenant_id IS NULL")
+        if cur.fetchone()["n"] != 0:
+            _fail("rebalance orders left unattributed")
+        _ok("a rebalance plan and its orders followed the strategy into the team")
+        cur.execute(
+            """
+            SELECT p.id FROM qd_manual_positions p
+            WHERE (p.tenant_id = %(tenant)s OR (p.tenant_id IS NULL AND p.user_id = %(user)s))
+            """,
+            {"tenant": team, "user": 2},
+        )
+        if cur.fetchall():
+            _fail("a teammate saw a book that was never shared")
+        _ok("sharing is explicit: an unshared book stays private")
+
+        print("11. private domains (credentials, money, identity)")
+        # alice owns the team, but her credential was attributed to her
+        # personal tenant, not the team she owns.
+        cur.execute(
+            "SELECT c.tenant_id FROM qd_exchange_credentials c WHERE c.user_id = 1"
+        )
+        credential_tenant = cur.fetchone()["tenant_id"]
+        if credential_tenant != alice_personal:
+            _fail(f"a credential followed the team instead of the person: {credential_tenant}")
+        _ok("a team owner's credential stays with them personally")
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM qd_exchange_credentials"
+            " WHERE tenant_id IN (SELECT id FROM qd_tenants WHERE tenant_type = 'team')"
+        )
+        if cur.fetchone()["n"] != 0:
+            _fail("a credential was attributed to a team")
+        _ok("no credential is attributed to a team")
+        # Deleting the attributed tenant must not delete the credential.
+        cur.execute("DELETE FROM qd_tenants WHERE id = %s", (alice_personal,))
+        cur.execute("SELECT COUNT(*) AS n FROM qd_exchange_credentials WHERE user_id = 1")
+        if cur.fetchone()["n"] != 1:
+            _fail("deleting a tenant destroyed a credential")
+        _ok("attribution is metadata: deleting a tenant keeps the credential")
+        # Re-create the personal tenant so the report below stays comparable.
+        cur.execute(
+            "INSERT INTO qd_tenants (slug, name, tenant_type, billing_owner_user_id, created_by)"
+            " VALUES ('p-1-restored', 'Personal', 'personal', 1, 1) RETURNING id"
+        )
+        restored = cur.fetchone()["id"]
+        cur.execute(
+            "UPDATE qd_exchange_credentials SET tenant_id = %s WHERE user_id = 1", (restored,)
+        )
+
+        print("12. attribution report")
         cur.execute("SELECT * FROM qd_tenant_attribution_v")
         for row in cur.fetchall():
             print(

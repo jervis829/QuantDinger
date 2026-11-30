@@ -208,6 +208,9 @@ def test_backfill_task_covers_every_migrated_domain():
         "qd_user_factors",
         "qd_backtest_runs",
         "qd_factor_research_runs",
+        "qd_manual_positions",
+        "qd_exchange_credentials",
+        "qd_oauth_links",
     ):
         assert f'("{table}", "user_id")' in task, table
     # History inherits through the migration cascade, not through owner rows.
@@ -264,3 +267,153 @@ def test_research_migration_is_registered_last():
     research_at = db_py.index("tenant-research-scoping-20261130")
     assert strategy_at < research_at
     assert "qd_backtest_runs" in db_py[research_at:research_at + 400]
+
+
+PORTFOLIO = MIGRATIONS / "20261130_tenant_portfolio_scoping.sql"
+
+
+def test_portfolio_migration_exists():
+    assert PORTFOLIO.exists(), "portfolio scoping migration missing"
+
+
+def test_portfolio_tables_carry_a_tenant_column():
+    sql = _read(PORTFOLIO)
+    for table in (
+        "qd_manual_positions",
+        "qd_position_alerts",
+        "qd_position_monitors",
+        "qd_portfolio_rebalance_plans",
+        "qd_portfolio_rebalance_orders",
+    ):
+        block = sql.split(f"ALTER TABLE {table}", 1)
+        assert len(block) == 2, f"{table} has no tenant column"
+        assert "ADD COLUMN IF NOT EXISTS tenant_id" in block[1][:200], table
+
+
+def test_rebalance_plan_follows_its_strategy_first():
+    """A plan generated for a strategy must not be attributed to the owner."""
+    sql = _read(PORTFOLIO)
+    block = sql.split("UPDATE qd_portfolio_rebalance_plans AS b", 1)[1]
+    strategy_pass = block.split(";", 1)[0]
+    owner_pass = block.split(";", 2)[1]
+    assert "qd_strategies_trading" in strategy_pass
+    assert "tenant_type = 'personal'" not in strategy_pass
+    assert "tenant_type = 'personal'" in owner_pass
+    assert block.index(strategy_pass) < block.index(owner_pass)
+
+
+def test_execution_tables_are_deliberately_left_unscoped():
+    """Credentials and live orders are not team property."""
+    sql = _read(PORTFOLIO)
+    for table in ("qd_quick_trades", "qd_position_reservations", "pending_orders"):
+        assert f"ALTER TABLE {table}" not in sql, table
+
+
+def test_portfolio_migration_is_registered_after_research():
+    db_py = (Path(__file__).resolve().parent.parent / "app" / "utils" / "db.py").read_text(encoding="utf-8")
+    research_at = db_py.index("tenant-research-scoping-20261130")
+    portfolio_at = db_py.index("tenant-portfolio-scoping-20261130")
+    assert research_at < portfolio_at
+    assert "qd_manual_positions" in db_py[portfolio_at:portfolio_at + 400]
+
+
+PRIVATE = MIGRATIONS / "20261130_tenant_private_scoping.sql"
+
+
+def test_private_migration_exists():
+    assert PRIVATE.exists(), "private scoping migration missing"
+
+
+def test_private_tables_are_attributed_to_personal_tenants_only():
+    """A credential is never a team asset, whatever the owner's memberships."""
+    sql = _read(PRIVATE)
+    blocks = sql.split("UPDATE ")
+    for table in ("qd_exchange_credentials", "qd_credits_log", "qd_mfa_challenges", "qd_oauth_links"):
+        block = next(b for b in blocks if b.startswith(table + " AS r"))
+        assert "tenant_type = 'personal'" in block
+        assert "billing_owner_user_id = r.user_id" in block
+
+
+def test_private_rows_survive_tenant_deletion():
+    """Attribution is reporting metadata; it must not delete the credential."""
+    sql = _read(PRIVATE)
+    assert "REFERENCES qd_tenants(id) ON DELETE SET NULL" in sql
+    assert "REFERENCES qd_tenants(id) ON DELETE CASCADE" not in sql
+
+
+def test_private_view_reports_every_row_as_private():
+    sql = _read(PRIVATE)
+    view = sql.split("CREATE OR REPLACE VIEW qd_tenant_attribution_v", 1)[1]
+    for table in ("qd_exchange_credentials", "qd_credits_log"):
+        block = view.split(f"FROM {table}", 1)[0].rsplit("UNION ALL", 1)[-1]
+        assert f"'{table}'" in block
+        # total_rows is echoed into private_rows for a P table.
+        assert "COUNT(*)" in block and "is_buy" not in block
+
+
+def test_private_migration_is_registered_after_portfolio():
+    db_py = (Path(__file__).resolve().parent.parent / "app" / "utils" / "db.py").read_text(encoding="utf-8")
+    portfolio_at = db_py.index("tenant-portfolio-scoping-20261130")
+    private_at = db_py.index("tenant-private-scoping-20261130")
+    assert portfolio_at < private_at
+    assert "qd_exchange_credentials" in db_py[private_at:private_at + 400]
+
+
+# --------------------------------------------------------------------------- #
+# `S` domains: shared infrastructure, never tenant data
+# --------------------------------------------------------------------------- #
+
+S_TABLES = (
+    "qd_agent_idempotency",
+    "qd_event_inbox",
+    "qd_execution_stream_health",
+    "qd_fundamental_sync_items",
+    "qd_login_attempts",
+    "qd_oauth_states",
+    "qd_process_leases",
+    "qd_strategy_runtime_leases",
+    "qd_strategy_shard_leases",
+    "qd_verification_codes",
+    "qd_worker_heartbeats",
+    "strategy_runtime_events",
+    "strategy_runtime_locks",
+    "strategy_runtime_state",
+)
+
+
+def test_shared_tables_never_gain_a_tenant_column():
+    """Leases and queues are infrastructure: scoping them would break workers."""
+    text = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(MIGRATIONS.glob("20261130_tenant_*.sql"))
+    )
+    for table in S_TABLES:
+        assert f"ALTER TABLE {table}" not in text, table
+        assert f"FROM {table}" not in text, table
+
+
+def test_shared_tables_are_absent_from_the_attribution_report():
+    sql = _read(PRIVATE)
+    view = sql.split("CREATE OR REPLACE VIEW qd_tenant_attribution_v", 1)[1]
+    for table in S_TABLES:
+        assert f"FROM {table}\n" not in view, table
+
+
+def test_every_tenant_column_references_the_tenant_table():
+    """A stray INTEGER column would let a dangling id survive."""
+    for path in sorted(MIGRATIONS.glob("20261130_tenant_*.sql")):
+        text = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if "ADD COLUMN IF NOT EXISTS tenant_id" in line:
+                assert "REFERENCES qd_tenants(id)" in line, (path.name, line)
+
+
+def test_shared_tables_are_only_read_as_aggregates_in_routes():
+    """An S table may reach a response as a count, never as an owner id."""
+    import re
+
+    source = (
+        Path(__file__).resolve().parent.parent / "app" / "openapi" / "routes" / "health.py"
+    ).read_text(encoding="utf-8")
+    block = source.split("FROM qd_worker_heartbeats", 1)[0].rsplit("SELECT", 1)[-1]
+    assert "COUNT(" in block
+    assert not re.search(r"\buser_id\b|\bowner_id\b", block)
