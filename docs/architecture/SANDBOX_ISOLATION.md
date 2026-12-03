@@ -73,8 +73,28 @@ and any exchange or SMTP credentials present there.
 That makes the flag appropriate for exactly one situation: a single operator on
 their own machine, running their own code, with no other users' secrets in the
 container. It is not appropriate for a shared or public deployment. The backend
-logs a warning every time it builds a sandbox worker with the flag on, and the
-worker repeats it on stderr so it appears in the strategy's error text.
+logs a warning at startup, another every time it builds a sandbox worker with
+the flag on, and the worker repeats it on stderr so it appears in the strategy's
+error text.
+
+## Confirming which mode a running instance is in
+
+The backend states its mode once at startup:
+
+```bash
+docker compose logs backend | grep "Sandbox isolation"
+```
+
+| Line | Meaning |
+| --- | --- |
+| `INFO ... landlock ABI=N + seccomp` | Full confinement. |
+| `WARNING ... seccomp only` | The flag is active; filesystem confinement is off. |
+| `ERROR ... unavailable` | No Landlock and no flag: every run will fail. |
+
+The warning and error lines also appear if the flag was set in the wrong file -
+a `WARNING` where you expected `INFO`, or an `ERROR` despite the flag, means it
+never reached the process. `.env` reaches the backend because it is mounted at
+`/app/.env` and loaded by the application, not because compose passes it.
 
 ## Verifying the boundary still holds
 

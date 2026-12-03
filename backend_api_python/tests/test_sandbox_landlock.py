@@ -112,3 +112,83 @@ def test_the_same_kernel_fails_closed_without_opt_in(monkeypatch):
 
     with pytest.raises(RuntimeError, match="Docker Desktop for macOS"):
         safe_exec_worker._apply_landlock_filesystem_policy(Path("/tmp"))
+
+
+def _startup(caplog):
+    import logging
+
+    from app.startup import _log_sandbox_isolation
+
+    caplog.set_level(logging.INFO, logger="app.startup")
+    _log_sandbox_isolation()
+    return [(r.levelname, r.getMessage()) for r in caplog.records]
+
+
+def _patch_probe(monkeypatch, abi):
+    """Patch the probe where the app imports it.
+
+    The worker tests below load ``safe_exec`` as a top-level module; the
+    application imports it as ``app.utils.safe_exec``, which is a separate
+    module object.
+    """
+    import app.utils.safe_exec as app_safe_exec
+
+    monkeypatch.setattr(app_safe_exec, "landlock_abi", lambda: abi)
+
+
+def test_status_reports_a_confined_sandbox_when_the_kernel_has_landlock(monkeypatch):
+    monkeypatch.delenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, raising=False)
+    monkeypatch.setattr(safe_exec, "landlock_abi", lambda: 4)
+    status = safe_exec.sandbox_isolation_status()
+    assert status["mode"] == "landlock+seccomp"
+    assert status["filesystem_confinement"] is True
+    assert status["landlock_abi"] == 4
+
+
+def test_status_reports_the_downgrade_only_when_it_was_asked_for(monkeypatch):
+    monkeypatch.setattr(safe_exec, "landlock_abi", lambda: None)
+    monkeypatch.delenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, raising=False)
+    assert safe_exec.sandbox_isolation_status()["mode"] == "unavailable"
+    monkeypatch.setenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, "1")
+    status = safe_exec.sandbox_isolation_status()
+    assert status["mode"] == "seccomp-only"
+    assert status["filesystem_confinement"] is False
+
+
+def test_status_never_raises_even_if_the_probe_breaks(monkeypatch):
+    import ctypes
+
+    def boom(*_args, **_kwargs):
+        raise OSError("no libc here")
+
+    monkeypatch.setattr(ctypes, "CDLL", boom)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert safe_exec.landlock_abi() is None
+
+
+def test_startup_names_the_active_mode(monkeypatch, caplog):
+    monkeypatch.delenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, raising=False)
+    _patch_probe(monkeypatch, 2)
+    records = _startup(caplog)
+    assert len(records) == 1
+    assert records[0][0] == "INFO"
+    assert "landlock ABI=2" in records[0][1]
+
+
+def test_startup_warns_loudly_about_the_downgrade(monkeypatch, caplog):
+    monkeypatch.setenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, "1")
+    _patch_probe(monkeypatch, None)
+    records = _startup(caplog)
+    assert [level for level, _ in records] == ["WARNING"]
+    message = records[0][1]
+    assert "seccomp only" in message
+    assert "/app/.env" in message
+    assert safe_exec.ALLOW_NO_LANDLOCK_ENV in message
+
+
+def test_startup_reports_an_unusable_sandbox_as_an_error(monkeypatch, caplog):
+    monkeypatch.delenv(safe_exec.ALLOW_NO_LANDLOCK_ENV, raising=False)
+    _patch_probe(monkeypatch, None)
+    records = _startup(caplog)
+    assert [level for level, _ in records] == ["ERROR"]
+    assert "Docker Desktop for macOS" in records[0][1]
