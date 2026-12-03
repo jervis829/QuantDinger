@@ -1,0 +1,85 @@
+# Sandbox isolation requirements
+
+Strategy and indicator code is untrusted: it is written by users, run on behalf
+of users, and can be edited by anyone with access to the IDE. The backend never
+runs it in-process. Each execution starts a short-lived worker
+(`app/utils/safe_exec_worker.py`) with `python -I`, an empty environment, a
+temporary working directory, a timeout and a memory ceiling, and before any user
+code executes that worker installs two kernel boundaries:
+
+| Boundary | Mechanism | What it prevents |
+| --- | --- | --- |
+| Filesystem | Landlock (`landlock_create_ruleset`, syscalls 444-446) | Reading `/app/.env`, credentials, the application tree, or any host file outside the interpreter's own libraries |
+| Capability | seccomp filter + `PR_SET_NO_NEW_PRIVS` | Network sockets, `execve`, `fork`, process control, namespace changes, file mutation |
+
+Both are installed *before* the user module is imported, so a strategy cannot
+observe, delay or undo them. If either cannot be installed the run fails; there
+is no silent fallback.
+
+## What the kernel must provide
+
+Landlock was merged in Linux 5.13 and requires `CONFIG_SECURITY_LANDLOCK=y`.
+Distribution kernels enable it (Ubuntu 22.04+, Debian 12+, Fedora 34+). A
+container shares its **host's** kernel, so the check is about the machine
+running Docker, not the image.
+
+Known hosts that do **not** provide it:
+
+| Host | Status |
+| --- | --- |
+| Docker Desktop for macOS | **Not supported.** Its LinuxKit VM is built without `CONFIG_SECURITY_LANDLOCK`; `/sys/kernel/security/lsm` lists capability and bpf only. |
+| Docker Desktop for Windows (WSL2) | Depends on the WSL kernel build; verify before relying on it. |
+| NAS/appliance distributions (Unraid, some Synology builds) | Frequently built without it. |
+| Kubernetes nodes with a custom kernel | Depends on the node image. |
+
+Check any host in one command:
+
+```bash
+docker run --rm python:3.12-alpine python -c \
+  "import ctypes;l=ctypes.CDLL(None,use_errno=True);l.syscall.restype=ctypes.c_long;\
+print('abi', l.syscall(444,None,0,1), 'errno', ctypes.get_errno())"
+```
+
+A non-negative `abi` means Landlock is available.
+
+## The error you get when it is missing
+
+```
+Sandbox worker error: RuntimeError: Landlock is unavailable (errno=38): this
+kernel does not implement landlock_create_ruleset. Docker Desktop for macOS
+ships a LinuxKit kernel built without CONFIG_SECURITY_LANDLOCK ...
+```
+
+`errno=38` is `ENOSYS` and `95` is `EOPNOTSUPP`. Both mean the syscall does not
+exist, not that permissions were denied.
+
+## Options when the kernel has no Landlock
+
+1. **Run the backend where the kernel supports it** - a Linux host, or a VM with
+   a distribution kernel (Ubuntu 22.04+, Debian 12+). This is the only option
+   that keeps the full boundary.
+2. **Accept the downgrade explicitly** by setting `SAFE_EXEC_ALLOW_NO_LANDLOCK=1`
+   on the backend (and any worker that executes strategy or indicator code).
+   The sandbox then runs with seccomp and `no_new_privs` only.
+
+## What the downgrade actually costs
+
+Without Landlock the *capability* boundary is unchanged: no sockets, no
+`execve`, no `fork`, no file mutation, no namespace changes. What is lost is
+read confinement. Strategy code could read any file the backend process can
+read - including `/app/.env`, which holds the database password, `SECRET_KEY`
+and any exchange or SMTP credentials present there.
+
+That makes the flag appropriate for exactly one situation: a single operator on
+their own machine, running their own code, with no other users' secrets in the
+container. It is not appropriate for a shared or public deployment. The backend
+logs a warning every time it builds a sandbox worker with the flag on, and the
+worker repeats it on stderr so it appears in the strategy's error text.
+
+## Verifying the boundary still holds
+
+`tests/test_sandbox_landlock.py` pins the default (fail closed), the opt-in
+plumbing, the wording of the diagnostic, and - by simulating an ENOSYS kernel -
+both outcomes. `tests/test_safe_exec.py` and `tests/test_sandbox_numpy_file_io.py`
+exercise the boundary itself: file reads outside the approved roots, network
+calls and `os.exec` must all be refused.

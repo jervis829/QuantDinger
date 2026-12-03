@@ -16,6 +16,51 @@ from app.utils.thread_capacity import format_thread_capacity
 logger = get_logger(__name__)
 
 
+# Opt-out for hosts whose kernel has no Landlock (notably Docker Desktop for
+# macOS, whose LinuxKit VM is built without CONFIG_SECURITY_LANDLOCK). Off by
+# default: enabling it drops filesystem confinement, so an operator has to ask
+# for it explicitly and gets a warning on every worker start.
+ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
+
+
+def allow_no_landlock() -> bool:
+    """Return whether the operator opted into running without Landlock."""
+    return str(os.environ.get(ALLOW_NO_LANDLOCK_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+_warned_no_landlock = False
+
+
+def _sandbox_worker_env() -> Dict[str, str]:
+    """Environment for a sandbox worker process.
+
+    The worker inherits nothing, so every setting it needs is passed here.
+    """
+    global _warned_no_landlock
+    allowed = allow_no_landlock()
+    if allowed and not _warned_no_landlock:
+        _warned_no_landlock = True
+        logger.warning(
+            "%s is set: strategy and indicator code will run without filesystem "
+            "confinement. Only do this on a machine you control, and never with "
+            "other users' credentials in the same container.",
+            ALLOW_NO_LANDLOCK_ENV,
+        )
+    return {
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        "PYTHONNOUSERSITE": "1",
+        "QD_SANDBOX_WORKER": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        ALLOW_NO_LANDLOCK_ENV: "1" if allowed else "0",
+    }
+
+
 RESERVED_SANDBOX_IDENTIFIERS: frozenset[str] = frozenset({
     'eval', 'exec', 'compile', '__import__',
     'getattr', 'setattr', 'delattr',
@@ -839,16 +884,7 @@ def safe_exec_isolated(
         }
 
     worker = Path(__file__).with_name("safe_exec_worker.py")
-    clean_env = {
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "TZ": "UTC",
-        "PYTHONNOUSERSITE": "1",
-        "QD_SANDBOX_WORKER": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-    }
+    clean_env = _sandbox_worker_env()
     try:
         with tempfile.TemporaryDirectory(prefix="quantdinger-sandbox-") as temp_dir:
             proc = subprocess.Popen(
@@ -943,16 +979,7 @@ def safe_discover_strategy_isolated(
         }
 
     worker = Path(__file__).with_name("safe_exec_worker.py")
-    clean_env = {
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "TZ": "UTC",
-        "PYTHONNOUSERSITE": "1",
-        "QD_SANDBOX_WORKER": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-    }
+    clean_env = _sandbox_worker_env()
     proc = None
     windows_job = None
     try:
