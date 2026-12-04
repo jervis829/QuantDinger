@@ -87,6 +87,11 @@ EOF
 为什么必须有这张表:一个"随机入场 + 宽止损"的对照,在牛市里靠**待在场内的时间**
 就能赢过慎重的引擎。不比 `excess` 和 `exposure`,会把 beta 当成 alpha。
 
+`Full metrics` 里还有三列是给"同样收益、不同质量"用的:`avg trade` / `median`
+(每笔对初始权益的影响)、`hold (h)`(平均持仓小时数)。`Exit anatomy` 列出离场原因构成
+—— 注意 `*_trail_stop`(吊灯移动后的止损)和 `*_stop_triggered`(初始结构止损)是
+两件事,混在一起看会误判"止损太紧"。
+
 `random_sparse` 是同一虚无假设的**低频率**版本(`random_entry_prob=0.002`),
 用来回答:"随机入场赢,是因为它更聪明,还是因为它更频繁?"
 

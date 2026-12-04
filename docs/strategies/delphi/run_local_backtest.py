@@ -295,6 +295,10 @@ def _parse_frame(frame, pd):
     return frame.sort_index()
 
 
+def _meta_path(path: Path) -> Path:
+    return path.with_suffix(".meta.json")
+
+
 def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, exchange: str):
     """Load one symbol's 1H candles, sliced to the requested window.
 
@@ -314,10 +318,26 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
     if path.exists():
         frame = _parse_frame(pd.read_csv(path), pd)
 
+    # "Covered" means the exchange has been asked for this window already, not
+    # that the window exists: SOL trades from 2020-08, so a request starting in
+    # 2019 can never be satisfied and would otherwise re-download on every run.
+    meta = {}
+    meta_file = _meta_path(path)
+    if meta_file.exists():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8")) or {}
+        except (ValueError, OSError):
+            meta = {}
+    provided_start = meta.get("provided_start")
+    provided_start = pd.Timestamp(provided_start) if provided_start else None
+    if provided_start is None and frame is not None and len(frame):
+        provided_start = frame.index[0]
+
     covered = (
         frame is not None
         and len(frame) > 1
-        and frame.index[0] <= want_start
+        and provided_start is not None
+        and provided_start <= want_start
         and frame.index[-1] >= want_end - pd.Timedelta(days=1)
     )
 
@@ -350,6 +370,15 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
             out.columns = ["timestamp", *list(out.columns[1:])]
             out["timestamp"] = out["timestamp"].astype("int64") // 1_000_000
             out.to_csv(path, index=False)
+            meta_file.write_text(
+                json.dumps({
+                    "requested_start": fetch_start.strftime("%Y-%m-%d"),
+                    "requested_end": fetch_end.strftime("%Y-%m-%d"),
+                    "provided_start": frame.index[0].isoformat(),
+                    "provided_end": frame.index[-1].isoformat(),
+                }, indent=2),
+                encoding="utf-8",
+            )
             print(f"[data  ] {base}: {len(frame)} bars -> {path}")
 
     window = frame.loc[want_start:want_end]
@@ -585,6 +614,8 @@ def _metrics(result: dict, frame=None) -> dict:
     kind of thing that turns a table into nonsense. Recomputing from the curve
     keeps every row comparable.
     """
+    import pandas as pd
+
     curve = result.get("equityCurve") or []
     values = [float(point.get("value") or 0.0) for point in curve if isinstance(point, dict)]
     initial = float(result.get("initialCapital") or (values[0] if values else 0.0) or 0.0)
@@ -614,6 +645,22 @@ def _metrics(result: dict, frame=None) -> dict:
     in_market = sum(1 for value in exposures if value > 1e-9) / len(exposures) if exposures else 0.0
     buy_hold = _buy_and_hold(frame, curve)
 
+    # Trade anatomy: 13 trades at +75% and 13 trades at -20% look identical in
+    # the return column, and differ completely in what you would do next.
+    trades = [item for item in (result.get("trades") or []) if isinstance(item, dict)]
+    profits = [float(item.get("profit") or 0.0) for item in trades]
+    holds = []
+    exits: dict[str, int] = {}
+    for item in trades:
+        try:
+            holds.append(
+                (pd.Timestamp(item["exit_time"]) - pd.Timestamp(item["entry_time"])).total_seconds() / 3600.0
+            )
+        except Exception:
+            pass
+        reason = str(item.get("close_reason") or "unknown")
+        exits[reason] = exits.get(reason, 0) + 1
+
     return {
         "return": total_return,
         "buy_hold": buy_hold,
@@ -621,6 +668,10 @@ def _metrics(result: dict, frame=None) -> dict:
         "exposure": avg_exposure,
         "in_market": in_market,
         "ret_per_exposure": (total_return / avg_exposure) if avg_exposure > 1e-9 else 0.0,
+        "avg_trade": (sum(profits) / len(profits) / initial) if profits and initial else 0.0,
+        "median_trade": (sorted(profits)[len(profits) // 2] / initial) if profits and initial else 0.0,
+        "hold_hours": (sum(holds) / len(holds)) if holds else 0.0,
+        "exits": ", ".join(f"{name}x{count}" for name, count in sorted(exits.items(), key=lambda kv: -kv[1])),
         "max_dd": max_dd,
         "sharpe": num("sharpeRatio"),
         "calmar": num("calmarRatio"),
@@ -717,17 +768,31 @@ def _render(rows: list[dict], symbols: list[str]) -> str:
         "",
         "## Full metrics",
         "",
-        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees | avg trade | median | hold (h) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         lines.append(
-            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {:.1%} | {:.2f} |".format(
+            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {:.1%} | {:.2f} | "
+            "{:+.2%} | {:+.2%} | {:.0f} |".format(
                 row["variant"], row["symbol"], row["return"], row["max_dd"], row["sharpe"],
                 row["calmar"], int(row["closed_trades"]), int(row["executions"]),
-                row["win_rate"], row["fees"],
+                row["win_rate"], row["fees"], row["avg_trade"], row["median_trade"],
+                row["hold_hours"],
             )
         )
+
+    # Why the trades ended is what tells you whether the exits are doing the
+    # work: a trend system whose wins are all "stop" is not a trend system.
+    lines += [
+        "",
+        "## Exit anatomy",
+        "",
+        "| variant | symbol | exits |",
+        "|---|---|---|",
+    ]
+    for row in rows:
+        lines.append(f"| `{row['variant']}` | {row['symbol']} | {row['exits'] or '-'} |")
 
     # The table that decides whether any of the above means anything: how much
     # capital was deployed, and whether simply holding the asset did better.

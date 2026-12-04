@@ -202,6 +202,7 @@ def _empty_book():
         "lowest_close": 0.0,
         "idx": 0,
         "pending_bars": 0,
+        "trailed": False,      # set once the chandelier has moved the stop
     }
 
 
@@ -615,13 +616,22 @@ def handle_data(context, data):
 
         if is_long and low <= book["stop"]:
             st["cooldown_until"] = idx + int(p["cooldown_bars"])
-            order_target_percent(symbol, 0.0, reason="delphi_long_stop_triggered")
+            # A trail exit and a hard stop are different events with the same
+            # price check; the reason string is the only place the difference
+            # survives into the trade log.
+            order_target_percent(
+                symbol, 0.0,
+                reason="delphi_long_trail_stop" if book["trailed"] else "delphi_long_stop_triggered",
+            )
             _reset_book(book)
             log.info("delphi long stop %.4f" % book["stop"])
             return
         if (not is_long) and high >= book["stop"]:
             st["cooldown_until"] = idx + int(p["cooldown_bars"])
-            order_target_percent(symbol, 0.0, reason="delphi_short_stop_triggered")
+            order_target_percent(
+                symbol, 0.0,
+                reason="delphi_short_trail_stop" if book["trailed"] else "delphi_short_stop_triggered",
+            )
             _reset_book(book)
             return
 
@@ -647,6 +657,7 @@ def handle_data(context, data):
                 cand = book["highest"] - p["long_trail_atr"] * trail_atr
                 if cand > book["stop"]:
                     book["stop"] = cand
+                    book["trailed"] = True
         else:
             s_act = p["short_trail_activate_atr"] if p["short_trail_activate_atr"] > 0 else p["trail_activate_atr"]
             ref_low = book["lowest_close"] if p["short_close_anchor"] else book["lowest"]
@@ -655,6 +666,7 @@ def handle_data(context, data):
                 cand = ref_low + p["short_trail_atr"] * trail_atr
                 if cand < book["stop"]:
                     book["stop"] = cand
+                    book["trailed"] = True
         return
 
     # a fill may still be in flight: orders execute on the next bar's open
