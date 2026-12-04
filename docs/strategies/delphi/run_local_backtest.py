@@ -819,6 +819,18 @@ def _metrics(result: dict, frame=None) -> dict:
     # the return column, and differ completely in what you would do next.
     trades = [item for item in (result.get("trades") or []) if isinstance(item, dict)]
     profits = [float(item.get("profit") or 0.0) for item in trades]
+
+    # A position that is rebalanced ten times is one decision, not ten. The
+    # engine books every partial close as a closed trade, and those records all
+    # carry the *original* entry time, so grouping by (side, entry_time)
+    # recovers the episode the strategy actually took. Without this, a book
+    # that trades continuously reports a per-trade t-statistic computed over
+    # serially dependent fragments of the same bet.
+    episode_totals: dict[tuple, float] = {}
+    for item in trades:
+        key = (str(item.get("side") or ""), str(item.get("entry_time") or ""))
+        episode_totals[key] = episode_totals.get(key, 0.0) + float(item.get("profit") or 0.0)
+    episode_profits = list(episode_totals.values())
     holds = []
     exits: dict[str, int] = {}
     for item in trades:
@@ -846,6 +858,10 @@ def _metrics(result: dict, frame=None) -> dict:
         # Raw per-trade returns, kept out of the CSV but used to pool symbols:
         # a variant's real sample size is every trade it took everywhere.
         "trade_returns": [(value / initial) for value in profits] if initial else [],
+        "episode_returns": [(value / initial) for value in episode_profits] if initial else [],
+        "episodes": len(episode_profits),
+        "avg_episode": (sum(episode_profits) / len(episode_profits) / initial) if episode_profits and initial else 0.0,
+        "t_episode": _t_stat(episode_profits),
         "median_trade": (sorted(profits)[len(profits) // 2] / initial) if profits and initial else 0.0,
         "hold_hours": (sum(holds) / len(holds)) if holds else 0.0,
         "exits": ", ".join(f"{name}x{count}" for name, count in sorted(exits.items(), key=lambda kv: -kv[1])),
@@ -911,39 +927,60 @@ def _explain_diag(payload: str) -> str:
     return "\n".join(lines)
 
 
-def _pooled_table(pooled: dict[str, list[float]]) -> list[str]:
-    """One row per variant with every symbol's trades pooled.
+def _pooled_table(pooled: dict) -> list[str]:
+    """One row per variant, pooling every symbol's trades *and* episodes.
 
-    Per-symbol rows answer "does this work on BTC"; the pooled row answers the
-    only question that decides anything, "is the mean trade different from
-    zero", with the sample size the whole run actually produced.
+    Per-symbol rows answer "does this work on BTC". The pooled row answers the
+    only question that decides anything: is the mean outcome different from
+    zero, with the sample the whole run actually produced.
+
+    Both statistics are shown because they answer different questions. A
+    trailing-stop book that rebalances gets many "trades" out of few decisions,
+    so the fragment t is computed over serially dependent observations and
+    reads high; the episode t counts one decision once. For a strategy that
+    enters and exits as a unit the two columns agree, and that agreement is
+    itself the check that the grouping is right.
     """
     lines = [
         "",
         "## Pooled across symbols",
         "",
-        "| variant | trades | mean trade | std | t |",
-        "|---|---|---|---|---|",
+        "| variant | trades | mean trade | t | episodes | mean episode | std episode | t episode |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for variant, values in pooled.items():
-        if not values:
-            lines.append(f"| `{variant}` | 0 | - | - | - |")
+        fragments = values.get("trades") or []
+        episodes = values.get("episodes") or []
+        if not fragments and not episodes:
+            lines.append(f"| `{variant}` | 0 | - | - | 0 | - | - | - |")
             continue
-        mean = sum(values) / len(values)
-        std = _stdev(values)
-        t = (mean / (std / (len(values) ** 0.5))) if std > 0 and len(values) > 2 else 0.0
+
+        def mean(values):
+            return sum(values) / len(values) if values else 0.0
+
+        def t_stat(values):
+            if len(values) < 3:
+                return 0.0
+            spread = _stdev(values)
+            return (mean(values) / (spread / (len(values) ** 0.5))) if spread > 0 else 0.0
+
         lines.append(
-            f"| `{variant}` | {len(values)} | {mean:+.2%} | {std:.2%} | {t:.1f} |"
+            "| `{}` | {} | {:+.2%} | {:.1f} | {} | {:+.2%} | {:.2%} | {:.1f} |".format(
+                variant, len(fragments), mean(fragments), t_stat(fragments),
+                len(episodes), mean(episodes), _stdev(episodes), t_stat(episodes),
+            )
         )
     lines += [
         "",
-        "|t| below 2 means the mean trade is inside the noise of its own spread.",
-        "The answer is more trades -- more symbols, more years -- not another knob.",
+        "`trades` are position changes as the engine books them; a book that",
+        "rebalances registers several per decision, so that column's t reads high.",
+        "`episodes` group them back into one bet each -- that is the number to",
+        "believe. |t| below 2 means the mean is inside the noise of its own spread.",
     ]
     return lines
 
 
-def _render(rows: list[dict], symbols: list[str], pooled: dict[str, list[float]] | None = None) -> str:
+def _render(rows: list[dict], symbols: list[str], pooled: dict | None = None) -> str:
     def fmt(v):
         return f"{v:.3f}" if isinstance(v, float) else str(v)
 
@@ -977,17 +1014,18 @@ def _render(rows: list[dict], symbols: list[str], pooled: dict[str, list[float]]
         "",
         "## Full metrics",
         "",
-        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees | avg trade | median | std | t | hold (h) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| variant | symbol | return | max dd | sharpe | calmar | trades | episodes | fills | win rate | fees | avg trade | median | std | t | t episode | hold (h) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         lines.append(
-            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {:.1%} | {:.2f} | "
-            "{:+.2%} | {:+.2%} | {:.2%} | {:.1f} | {:.0f} |".format(
+            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {} | {:.1%} | {:.2f} | "
+            "{:+.2%} | {:+.2%} | {:.2%} | {:.1f} | {:.1f} | {:.0f} |".format(
                 row["variant"], row["symbol"], row["return"], row["max_dd"], row["sharpe"],
-                row["calmar"], int(row["closed_trades"]), int(row["executions"]),
-                row["win_rate"], row["fees"], row["avg_trade"], row["median_trade"],
-                row["std_trade"], row["t_stat"], row["hold_hours"],
+                row["calmar"], int(row["closed_trades"]), int(row.get("episodes", 0)),
+                int(row["executions"]), row["win_rate"], row["fees"], row["avg_trade"],
+                row["median_trade"], row["std_trade"], row["t_stat"],
+                row.get("t_episode", 0.0), row["hold_hours"],
             )
         )
 
@@ -1126,7 +1164,7 @@ def main(argv=None) -> int:
         print(f"[data  ] {base}: {len(frame)} bars {frame.index[0]} .. {frame.index[-1]}")
 
     rows = []
-    pooled: dict[str, list[float]] = {}
+    pooled: dict[str, dict] = {}
     for variant in variants:
         for base in bases:
             instrument = f"Crypto:{base}/{QUOTE}@swap"
@@ -1134,7 +1172,9 @@ def main(argv=None) -> int:
             started = time.time()
             result = run_one(code, instrument, frames[base], variant["params"], args)
             metrics = _metrics(result, frames[base])
-            pooled.setdefault(variant["id"], []).extend(metrics.pop("trade_returns", []))
+            bucket = pooled.setdefault(variant["id"], {"trades": [], "episodes": []})
+            bucket["trades"].extend(metrics.pop("trade_returns", []))
+            bucket["episodes"].extend(metrics.pop("episode_returns", []))
             rows.append({"variant": variant["id"], "symbol": base, **metrics})
             print(
                 f"[run   ] {variant['id']:<16} {base:<4} "

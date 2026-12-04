@@ -195,3 +195,32 @@ def test_benchmark_carries_its_own_drawdown(runner):
 def test_benchmark_is_empty_without_a_curve(runner):
     index = pd.date_range("2024-01-01", periods=10, freq="h")
     assert runner._benchmark(_ohlcv(index), []) == {"return": 0.0, "max_dd": 0.0, "calmar": 0.0}
+
+
+def test_episodes_group_rebalances_into_one_bet(runner):
+    """A rebalanced position is one decision, not one per partial close.
+
+    The engine books every partial close as a closed trade and stamps all of
+    them with the original entry time, so (side, entry_time) recovers the bet.
+    Left ungrouped, a continuously-held book reports a per-trade t-statistic
+    over fragments of the same position, and it reads about twice as high.
+    """
+    trades = [
+        {"side": "long", "entry_time": "2024-01-01T00:00:00", "exit_time": "2024-01-05T00:00:00",
+         "profit": 100.0, "close_reason": "core_long"},
+        {"side": "long", "entry_time": "2024-01-01T00:00:00", "exit_time": "2024-01-09T00:00:00",
+         "profit": -40.0, "close_reason": "core_long"},
+        {"side": "long", "entry_time": "2024-01-01T00:00:00", "exit_time": "2024-01-20T00:00:00",
+         "profit": 60.0, "close_reason": "core_flat"},
+        {"side": "long", "entry_time": "2024-02-01T00:00:00", "exit_time": "2024-02-10T00:00:00",
+         "profit": 20.0, "close_reason": "core_flat"},
+    ]
+    result = {"equityCurve": [], "initialCapital": 1000.0, "finalEquity": 1140.0, "trades": trades}
+
+    metrics = runner._metrics(result, None)
+
+    # three fragments -> one bet of +120, then a second bet of +20
+    assert metrics["episodes"] == 2
+    assert metrics["avg_episode"] == pytest.approx(70.0 / 1000.0)
+    assert len(metrics["trade_returns"]) == 4
+    assert len(metrics["episode_returns"]) == 2

@@ -156,7 +156,7 @@ def main(argv=None) -> int:
         print(f"[data  ] {base}: {len(frame)} bars {frame.index[0]} .. {frame.index[-1]}")
 
     rows = []
-    pooled: dict[str, list[float]] = {}
+    pooled: dict[str, dict] = {}
     for variant in chosen:
         for base in bases:
             instrument = f"Crypto:{base}/{QUOTE}@swap"
@@ -164,7 +164,9 @@ def main(argv=None) -> int:
             started = time.time()
             result = harness.run_one(code, instrument, frames[base], variant["params"], args)
             metrics = harness._metrics(result, frames[base])
-            pooled.setdefault(variant["id"], []).extend(metrics.pop("trade_returns", []))
+            bucket = pooled.setdefault(variant["id"], {"trades": [], "episodes": []})
+            bucket["trades"].extend(metrics.pop("trade_returns", []))
+            bucket["episodes"].extend(metrics.pop("episode_returns", []))
             rows.append({"variant": variant["id"], "symbol": base, **metrics})
             print(
                 f"[run   ] {variant['id']:<14} {base:<4} "
@@ -199,12 +201,6 @@ def main(argv=None) -> int:
         writer.writeheader()
         writer.writerows(rows)
 
-    print(
-        "[note  ] `trades` here counts position changes, including rebalances that\n"
-        "         keep the same side. The pooled t is therefore computed over a\n"
-        "         serially dependent sample and reads high; it is not the same\n"
-        "         statistic as the round-trip t in the v5 report."
-    )
     report = harness._render(rows, bases, pooled)
     md_path = out_dir / "delphi_core_summary.md"
     md_path.write_text(report, encoding="utf-8")
