@@ -1,19 +1,87 @@
 # Delphi II：修复版 / 消融实验 / 波动率目标重构版
 
-这套文件针对的是**另一个仓库** `jervis829/QuantPlatform` 里的策略
-`scripts/seed_delphi_strategies.DELPHI_STRATEGY_CODE`（Delphi II v5.0，
-支撑阻力 + 缠论分型）。这里放三个可直接用的产物 + 一套测试，用来回答
-「v5.0 的数字里，哪些来自设计、哪些来自 bug、哪些只是拟合」。
+策略本体是 **Delphi II v5.0**（支撑阻力 + 缠论分型）。它最初写在
+`jervis829/QuantPlatform` 的 `scripts/seed_delphi_strategies.py` 里，只能用
+那套 SDK 跑，本实例加载不了。
+
+所以这里有两份实现：
+
+- **`delphi_v5_qd.py`**：按 Strategy API V2 重写的移植版，**在本实例直接能跑**，
+  配套 `run_local_backtest.py` 本地做消融。
+- `delphi_v5_1_fixed.py` / `delphi_v6_vol_target.py`：同一套修复与重构，保持
+  QuantPlatform SDK 形态，给那套平台用。
+
+两边回答的是同一个问题：v5.0 的数字里，哪些来自设计、哪些来自 bug、哪些只是
+对样本的拟合。
 
 | 文件 | 作用 | 怎么用 |
 | --- | --- | --- |
-| `delphi_v5_1_fixed.py` | v5.0 的逻辑 + 8 项修复，每项一个开关（默认=已修复） | 作为 `code` 上传，参数沿用 v5.0 payload |
-| `delphi_v6_vol_target.py` | 重构版：删掉走廊参数，换成波动率目标 + 组合热预算 | 同上，参数用 v6 的默认值 |
-| `run_ablation.py` | 15 个变体 × 3 标的，跑消融 + 随机入场对照，出 CSV/Markdown | `python3 run_ablation.py --dry-run` 先看计划 |
-| `../../backend_api_python/tests/test_delphi_v5_1_logic.py` | 29 个测试，用桩 SDK 直接驱动 `on_bar` | `pytest tests/test_delphi_v5_1_logic.py` |
+| **`delphi_v5_qd.py`** | **本实例可跑的移植版**（Strategy API V2），v5.0 逻辑 + 8 项修复 + v6 波动率目标，全部由参数切换 | 和任何 v2 策略一样，进回测中心 / 本地 runner |
+| **`run_local_backtest.py`** | **本地跑消融**：拉 1H K 线 → 跑 16 个变体 → 出 CSV/Markdown。不碰任何外部服务 | `--list-variants` 先看矩阵 |
+| `delphi_v5_1_fixed.py` | QuantPlatform SDK 原版修复（给那套平台用） | 作为 `code` 上传 |
+| `delphi_v6_vol_target.py` | QuantPlatform SDK 上的波动率目标重构版 | 同上 |
+| `run_ablation.py` | 对着 QuantPlatform API 跑同一套消融 | `--dry-run` 先看计划 |
+| `tests/test_delphi_v5_qd_strategy.py` | 移植版 7 个测试（真的会成交，不是空曲线） | `pytest tests/test_delphi_v5_qd_strategy.py` |
+| `tests/test_delphi_v5_1_logic.py` | 原版 29 个测试（桩 SDK，逐项验证 8 个修复） | `pytest tests/test_delphi_v5_1_logic.py` |
 
-> 这些文件放在 QuantDinger 仓库里只是**归档 + 测试**：策略跑在 QuantPlatform，
-> 所以两个模块都是自包含的单个代码块，不 import 本仓库任何东西。
+> 四个策略模块都是自包含的单个代码块，不 import 对方平台的任何东西：
+> `*_qd.py` 用 Strategy API V2，`*_fixed.py` / `*_v6.py` 用 QuantPlatform SDK。
+> `run_local_backtest.py` 用前者，`run_ablation.py` 用后者。
+
+---
+
+## 0. 在本实例里直接跑（推荐的入口）
+
+原版 Delphi 是给 QuantPlatform SDK 写的，这里跑不起来。`delphi_v5_qd.py` 是
+按 Strategy API V2 重写的移植版：入场规则、缠论分型几何、每一个阈值都照搬，
+所以同一套消融矩阵可以在本地跑完，不需要第二个服务。
+
+```bash
+cd ~/quantdinger-src
+
+# 1) 看矩阵
+python3 docs/strategies/delphi/run_local_backtest.py --list-variants
+
+# 2) 第一次拉 1H K 线（币安公共 REST，无需 key），落盘到 data/ 复用
+python3 docs/strategies/delphi/run_local_backtest.py --fetch --start 2023-10-15 --end 2026-07-01
+
+# 3) 跑全部 16 个变体 × 3 个标的
+python3 docs/strategies/delphi/run_local_backtest.py
+
+# 还是先跑最便宜的一档
+python3 docs/strategies/delphi/run_local_backtest.py --variants baseline,v50_literal,random_entry
+```
+
+输出：`out/delphi_local_results.csv`、`out/delphi_local_summary.md`。
+
+### 两个必须知道的环境变量
+
+Strategy API V2 **只有在 `QD_STRATEGY_RUNTIME_WORKER=1` 时才真正加载策略函数**，
+而且没有 Landlock 时拒绝执行用户代码。少任何一个，回测都会"成功"返回一条
+平线——不报错，最坑的一种失败。
+
+- `tests/conftest.py` 已经给了第一个；直接写脚本时要自己设。
+- macOS 没有 Landlock，`run_local_backtest.py` 会自动设
+  `SAFE_EXEC_ALLOW_NO_LANDLOCK=1` 并打印警告；在 Linux 上用 `--confined` 关掉它。
+
+```bash
+# 等价的手写版本
+QD_STRATEGY_RUNTIME_WORKER=1 SAFE_EXEC_ALLOW_NO_LANDLOCK=1 python3 - <<'EOF'
+...
+EOF
+```
+
+### 移植版与原版的差异（引用数字前必读）
+
+1. **成交模型**：这边的引擎在收盘下单、下一根开盘成交；原版是 STOP_MARKET 在
+   止损价成交。所以**绝对收益与原平台不可比**，只有本文件内部的变体之间可比。
+2. **资金费率**不计入（v2 引擎没有）。空头越多，低估越明显——这正是 v6 把
+   空头仓位按波动率压小的另一个理由。
+3. **杠杆**：默认 `--leverage 3`，对应策略里 `allow_leverage(max_leverage=3)`；
+   原版没有这个上限。
+4. **严格程度**：`sr_touch_atr=1.2` 是拿 1H ATR 去卡日线均线，命中本来就稀少
+   （原版两年半也只有几十笔）。合成数据上它几乎不触发，因此测试里放宽到
+   5.0 —— 这是**测试参数**，不是建议值。真实数据请用默认值。
 
 ---
 
@@ -130,7 +198,8 @@ python3 docs/strategies/delphi/run_ablation.py \
 
 ```bash
 cd backend_api_python
-python3 -m pytest tests/test_delphi_v5_1_logic.py -q
+python3 -m pytest tests/test_delphi_v5_1_logic.py -q   # 29 个：原版逻辑，桩 SDK
+python3 -m pytest tests/test_delphi_v5_qd_strategy.py -q  # 7 个：移植版，真引擎
 ```
 
 29 个测试，全部不需要数据库/网络：用桩 `quant_platform` SDK 直接驱动
@@ -139,10 +208,13 @@ F3、F4（含端到端：止损后 `_cooldown_until` 生效）、F5（去重/失
 F6（上限与 risk 预算两种约束的定量结果）、F8（确定性）、v6 的波动率缩放与
 热预算上限、以及消融矩阵本身的完整性（变体不得给模型发未知参数）。
 
-> 本沙箱的 Python 是 3.11.2，装不上仓库 `requirements.txt`（numpy 要求
-> ≥3.11.5），所以整套后端测试跑不起来，本文件用
-> `--noconftest` 单独跑通：`python3 -m pytest tests/test_delphi_v5_1_logic.py --noconftest -q`
-> → **29 passed**。在没有该限制的环境里直接 `pytest` 即可。
+`test_delphi_v5_qd_strategy.py` 跑的是真引擎：断言**成交笔数 > 0**（防"静默平线"）、
+随机对照可复现、两个引擎都能被选中、v6 定仓不爆仓、以及每个审计开关都真的改变了
+结果（如果两个开关都不影响结果，说明它们是死的，消融那一行就是噪声）。
+
+> 本沙箱的 Python 是 3.11.2，装不上仓库 `requirements.txt`（pandas 要求
+> ≥3.11.5），所以整套后端测试跑不起来，这两个文件用 `--noconftest` 单独跑通：
+> `29 passed` 与 `7 passed`。在没有该限制的环境里直接 `pytest` 即可。
 
 ---
 
@@ -153,6 +225,10 @@ F6（上限与 risk 预算两种约束的定量结果）、F8（确定性）、v
 2. 再跑修复组（`dayroll_off` / `stop_clamp` / `cooldown_off` / `impulse_v50`），
    把 v5.0 的历史数字拆成「设计」与「bug」两半。
 3. 然后跑组件组（`no_*` / `breakout_only` / `both_engines`），删掉装饰性过滤器。
-4. 最后在同一窗口跑 `v6_voltarget`；然后把平台窗口切到 2019–2022 重跑
-   `abl_fixed` 与 `abl_v6_voltarget` 作为**真**样本外（`--out-dir out/oos`）。
-   窗口由平台配置决定，本脚本不伪造日期字段。
+4. 最后跑 `v6_voltarget`；再把 `--start/--end` 切到 2020–2022 重跑
+   `baseline` 与 `v6_voltarget` 作为**真**样本外。
+
+本地版（`run_local_backtest.py`）的变体名：`baseline` / `v50_literal` /
+`dayroll_off` / `stop_clamp` / `cooldown_off` / `impulse_v50` / `risk_live` /
+`breakout_only` / `both_engines` / `no_sr_touch` / `no_pullback` / `no_slope` /
+`no_reversal_exit` / `random_entry` / `v6_voltarget` / `v6_heat_3`。

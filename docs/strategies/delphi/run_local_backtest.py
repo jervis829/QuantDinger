@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Run the Delphi II ablation locally, on this instance's own backtest engine.
+
+Why this file exists
+--------------------
+``run_ablation.py`` talks to a separate QuantPlatform service because the
+original strategy was written against that SDK. This script does the same job
+with nothing but this repo: it loads 1H candles, runs
+``StrategyV2BacktestRunner`` in-process, and prints the same comparison table.
+No second API, no admin key, no upload step.
+
+    # 1) see the matrix
+    python3 docs/strategies/delphi/run_local_backtest.py --list-variants
+
+    # 2) fetch candles once (Binance public REST, no key), then run everything
+    python3 docs/strategies/delphi/run_local_backtest.py --fetch --start 2023-10-15 --end 2026-07-01
+
+    # 3) re-run from cache, one axis at a time
+    python3 docs/strategies/delphi/run_local_backtest.py --variants baseline,random_entry
+
+Data
+----
+``--data-dir`` holds ``<BASE>USDT_1h.csv`` files with columns
+``timestamp,open,high,low,close,volume`` (timestamp in ms or ISO). Missing
+files are downloaded with ``--fetch``; nothing is fetched otherwise.
+
+Execution model (read before comparing with the old numbers)
+------------------------------------------------------------
+This engine queues an order at bar close and fills it at the *next* bar's open.
+The original fired STOP_MARKET orders that filled at the stop price, so exits
+here are slightly worse. Absolute returns are therefore not comparable with the
+QuantPlatform runs; comparisons *between variants in this file* are apples to
+apples, because every variant shares the same execution model.
+
+Environment
+-----------
+Strategy API V2 only loads handler functions when ``QD_STRATEGY_RUNTIME_WORKER=1``
+and it refuses to execute user code without Landlock. On macOS (no Landlock)
+the script sets ``SAFE_EXEC_ALLOW_NO_LANDLOCK=1`` for you and says so. Pass
+``--confined`` to forbid that: then it will only run where Landlock works
+(Linux), which is the right choice on a shared machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+BACKEND = REPO / "backend_api_python"
+
+STRATEGY = HERE / "delphi_v5_qd.py"
+DEFAULT_SYMBOLS = ["BTC", "ETH", "SOL"]
+QUOTE = "USDT"
+
+# Every variant is the same code with different parameters: one axis at a time.
+BASE = {
+    "min_dist_atr_d": 0.20,
+    "soft_dist_atr_d": 2.8,
+    "max_dist_atr_d": 5.5,
+    "short_max_dist_atr_d": 3.4,
+    "extended_size_mult": 0.55,
+    "short_size_mult": 0.50,
+    "channel_lookback": 48,
+    "channel_atr_mult": 0.10,
+    "require_close_breakout": True,
+    "require_ema50_slope": True,
+    "enable_sr_fractal_entry": True,
+    "enable_breakout_entry": False,
+    "fractal_tf_bars": 3,
+    "sr_touch_atr": 1.2,
+    "min_pullback_atr": 2.5,
+    "sr_stop_n_atr": 2.5,
+    "sr_min_stop_atr": 3.5,
+    "sr_max_stop_atr": 6.0,
+    "stop_mode": "gate",
+    "one_pb_per_impulse": True,
+    "impulse_dedupe": True,
+    "impulse_rearm_bars": 48,
+    "fractal_arm_bars": 36,
+    "init_stop_atr": 5.0,
+    "trail_activate_atr": 3.5,
+    "long_trail_atr": 8.0,
+    "short_trail_atr": 5.4,
+    "short_trail_activate_atr": 4.0,
+    "short_close_anchor": True,
+    "lock_entry_atr": True,
+    "enable_reversal_exit": True,
+    "cooldown_bars": 24,
+    "utc_day_roll": True,
+    "min_day_bars": 18,
+    "sizing_model": "risk",
+    "risk_pct": 0.045,
+    "max_notional_frac": 0.90,
+    "target_vol_annual": 0.35,
+    "vol_lookback_d": 20,
+    "max_gross_frac": 1.00,
+    "max_portfolio_heat": 0.06,
+    "concurrent_symbols": 3,
+    "entry_mode": "signal",
+    "random_entry_prob": 0.02,
+    "random_seed": 7,
+    "trade_start": "2024-01-01",
+}
+
+
+def build_variants() -> list[dict]:
+    def variant(vid: str, title: str, why: str, **overrides) -> dict:
+        params = dict(BASE)
+        params.update(overrides)
+        return {"id": vid, "title": title, "why": why, "params": params}
+
+    return [
+        variant("baseline", "v5.1 全部修复（基准）",
+                "reference row; every other row differs by one switch"),
+        variant("v50_literal", "v5.0 原样（关掉全部修复）",
+                "all eight fixes off at once: this is what the old numbers came from",
+                utc_day_roll=False, stop_mode="clamp", cooldown_bars=0, impulse_dedupe=False),
+        variant("dayroll_off", "关闭UTC日界",
+                "daily EMA/ATR_D rolled every 24 bars instead of on the UTC boundary",
+                utc_day_roll=False),
+        variant("stop_clamp", "结构止损改回夹取",
+                "v5.0 silently moved stops inside the structure",
+                stop_mode="clamp"),
+        variant("cooldown_off", "关闭止损冷却",
+                "stop -> re-enter -> stop chains in chop", cooldown_bars=0),
+        variant("impulse_v50", "关闭脉冲去重",
+                "v5.0 re-armed the impulse on every new 48H high", impulse_dedupe=False),
+        variant("risk_live", "放开名义上限至3.0",
+                "lets risk_pct actually bind instead of the 90% cap", max_notional_frac=3.0),
+        variant("breakout_only", "仅1H箱体突破引擎",
+                "the v4.x engine on its own; is the S/R fractal engine better?",
+                enable_sr_fractal_entry=False, enable_breakout_entry=True),
+        variant("both_engines", "双引擎共振",
+                "does adding breakouts to the S/R engine help or add noise?",
+                enable_breakout_entry=True),
+        variant("no_sr_touch", "关闭支撑阻力邻近距离过滤",
+                "if the S/R proximity filter is decoration, results barely move",
+                sr_touch_atr=100.0),
+        variant("no_pullback", "关闭回撤深度过滤",
+                "same question for min_pullback_atr", min_pullback_atr=0.0),
+        variant("no_slope", "关闭日线EMA50斜率过滤",
+                "how much of the trend filter is the slope test alone?",
+                require_ema50_slope=False),
+        variant("no_reversal_exit", "关闭日线反转离场",
+                "daily reversal exit vs stops alone", enable_reversal_exit=False),
+        variant("random_entry", "随机入场对照（同趋势门/同止损/同仓位）",
+                "the decisive row: random entry timing, everything else identical",
+                entry_mode="random"),
+        variant("v6_voltarget", "v6 波动率目标 + 组合热预算",
+                "corridor replaced by target_vol / realised_vol", sizing_model="vol_target"),
+        variant("v6_heat_3", "v6 热预算收紧至3%",
+                "does half the heat keep most of the return?",
+                sizing_model="vol_target", max_portfolio_heat=0.03),
+    ]
+
+
+# --------------------------------------------------------------------- data
+def _frame_path(data_dir: Path, base: str, frequency: str = "1h") -> Path:
+    return data_dir / f"{base}{QUOTE}_{frequency}.csv"
+
+
+def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, exchange: str):
+    import pandas as pd
+
+    path = _frame_path(data_dir, base)
+    if path.exists():
+        frame = pd.read_csv(path)
+    elif fetch:
+        frame = _download(base, start, end, exchange)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(path, index=False)
+        print(f"[data  ] {base}: {len(frame)} bars -> {path}")
+    else:
+        raise SystemExit(
+            f"missing {path}\n"
+            f"run once with --fetch, or drop a CSV with columns "
+            f"timestamp,open,high,low,close,volume there."
+        )
+
+    if "timestamp" in frame.columns:
+        stamps = frame["timestamp"]
+        if stamps.dtype == object:
+            index = pd.to_datetime(stamps, utc=False)
+        else:
+            index = pd.to_datetime(stamps.astype("int64"), unit="ms")
+    else:
+        index = pd.to_datetime(frame.iloc[:, 0])
+    frame = frame.set_index(index)
+    frame = frame[["open", "high", "low", "close", "volume"]].astype(float)
+    if getattr(frame.index, "tz", None) is not None:
+        frame.index = frame.index.tz_convert(None)
+    return frame.sort_index()
+
+
+def _download(base: str, start: str, end: str, exchange: str):
+    import pandas as pd
+
+    sys.path.insert(0, str(BACKEND))
+    from app.data_sources.native_crypto import create_native_crypto_client
+
+    client = create_native_crypto_client(exchange, "swap")
+    start_ms = int(pd.Timestamp(start).timestamp() * 1000)
+    end_ms = int(pd.Timestamp(end).timestamp() * 1000)
+    pair = f"{base}/{QUOTE}"
+    rows: list[list] = []
+    cursor = start_ms
+    page = client.ohlcv_page_limit(historical=True)
+    while cursor < end_ms:
+        batch = client.fetch_ohlcv(pair, "1h", since=cursor, limit=page, until=end_ms)
+        if not batch:
+            break
+        rows.extend(batch)
+        next_cursor = int(batch[-1][0]) + 3_600_000
+        if next_cursor <= cursor:
+            break
+        cursor = next_cursor
+        if len(rows) % (page * 5) < page:
+            print(f"[fetch ] {base}: {len(rows)} bars ...")
+        time.sleep(0.12)  # stay well inside the public rate limit
+    if not rows:
+        raise SystemExit(f"no candles returned for {pair} on {exchange}")
+    return pd.DataFrame(
+        [{"timestamp": int(r[0]), "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]} for r in rows]
+    )
+
+
+# -------------------------------------------------------------------- engine
+def _prepare_runtime(confined: bool) -> None:
+    os.environ["QD_STRATEGY_RUNTIME_WORKER"] = "1"
+    if not confined:
+        os.environ.setdefault("SAFE_EXEC_ALLOW_NO_LANDLOCK", "1")
+        print(
+            "[env   ] SAFE_EXEC_ALLOW_NO_LANDLOCK=1: strategy code runs without filesystem\n"
+            "         confinement. Fine on a machine you control; use --confined on Linux."
+        )
+    sys.path.insert(0, str(BACKEND))
+
+
+def _code_for(instrument: str) -> str:
+    source = STRATEGY.read_text(encoding="utf-8")
+    marker = 'INSTRUMENT = "Crypto:BTC/USDT@swap"'
+    if marker not in source:
+        raise SystemExit(f"{STRATEGY} no longer declares {marker}")
+    return source.replace(marker, f'INSTRUMENT = "{instrument}"')
+
+
+def run_one(code: str, instrument: str, frame, params: dict, args):
+    from app.services.strategy_v2.runtime import StrategyV2BacktestRunner
+
+    runner = StrategyV2BacktestRunner(
+        code=code,
+        frames={instrument: frame},
+        initial_capital=float(args.initial_capital),
+        params=params,
+        commission=float(args.commission),
+        slippage=float(args.slippage),
+        leverage_enabled=True,
+        leverage=float(args.leverage),
+    )
+    return runner.run()
+
+
+def _metrics(result: dict) -> dict:
+    """Equity-curve metrics, computed here so the units are unambiguous.
+
+    The engine's ``totalReturn`` / ``maxDrawdown`` fields are reported in
+    different units across versions (percent vs fraction), which is exactly the
+    kind of thing that turns a table into nonsense. Recomputing from the curve
+    keeps every row comparable.
+    """
+    curve = result.get("equityCurve") or []
+    values = [float(point.get("value") or 0.0) for point in curve if isinstance(point, dict)]
+    initial = float(result.get("initialCapital") or (values[0] if values else 0.0) or 0.0)
+    final = float(result.get("finalEquity") or (values[-1] if values else 0.0) or 0.0)
+    total_return = (final / initial - 1.0) if initial > 0 else 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for value in values:
+        peak = max(peak, value)
+        if peak > 0:
+            max_dd = min(max_dd, value / peak - 1.0)
+
+    def num(key, default=0.0):
+        value = result.get(key)
+        return float(value) if isinstance(value, (int, float)) else default
+
+    return {
+        "return": total_return,
+        "max_dd": max_dd,
+        "sharpe": num("sharpeRatio"),
+        "calmar": num("calmarRatio"),
+        "closed_trades": num("totalTrades"),
+        "executions": num("totalExecutions"),
+        "win_rate": num("winRate"),
+        "fees": num("totalCommission"),
+        "final_equity": final,
+    }
+
+
+def _render(rows: list[dict], symbols: list[str]) -> str:
+    def fmt(v):
+        return f"{v:.3f}" if isinstance(v, float) else str(v)
+
+    lines = [
+        "# Delphi II local ablation",
+        "",
+        "Execution model: signal at bar close, fill at the next bar's open.",
+        "`trades` counts closed round trips; `fills` counts executions.",
+        "Read `trades` first: under ~30 closed trades the return column is noise.",
+        "",
+        "| variant | " + " | ".join(f"{s} ret / dd / trades / fills" for s in symbols) + " |",
+        "|---|" + "---|" * len(symbols),
+    ]
+    by_variant: dict[str, dict[str, dict]] = {}
+    for row in rows:
+        by_variant.setdefault(row["variant"], {})[row["symbol"]] = row
+    for vid, per_symbol in by_variant.items():
+        cells = []
+        for sym in symbols:
+            row = per_symbol.get(sym)
+            if not row:
+                cells.append("-")
+                continue
+            cells.append(
+                f"{row['return']:.2%} / {row['max_dd']:.2%} / "
+                f"{int(row['closed_trades'])} / {int(row['executions'])}"
+            )
+        lines.append(f"| `{vid}` | " + " | ".join(cells) + " |")
+
+    lines += [
+        "",
+        "## Full metrics",
+        "",
+        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        lines.append(
+            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {:.1%} | {:.2f} |".format(
+                row["variant"], row["symbol"], row["return"], row["max_dd"], row["sharpe"],
+                row["calmar"], int(row["closed_trades"]), int(row["executions"]),
+                row["win_rate"], row["fees"],
+            )
+        )
+
+    lines += [
+        "",
+        "## How to read this",
+        "",
+        "1. `random_entry` vs `baseline`: if the real entry is not clearly ahead,",
+        "   the S/R + fractal engine adds no information.",
+        "2. `v50_literal` vs `baseline`: how much of the original number came from",
+        "   the bugs rather than from the design.",
+        "3. Any `no_*` row within noise of `baseline`: that filter is decoration.",
+        "4. `v6_voltarget` vs `baseline`: the refactor should keep most of the return",
+        "   and shrink the spread across symbols.",
+        "",
+        "Absolute numbers are not comparable with the QuantPlatform backtests:",
+        "different fill model, and funding is not modelled here.",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--variants", default=None, help="comma separated subset of variant ids")
+    parser.add_argument("--list-variants", action="store_true")
+    parser.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS), help="BTC,ETH,SOL")
+    parser.add_argument("--data-dir", default=str(HERE / "data"))
+    parser.add_argument("--out-dir", default=str(HERE / "out"))
+    parser.add_argument("--fetch", action="store_true", help="download missing candles from the exchange")
+    parser.add_argument("--exchange", default="binance")
+    parser.add_argument("--start", default="2023-10-15")
+    parser.add_argument("--end", default="2026-07-01")
+    parser.add_argument("--initial-capital", type=float, default=10000.0)
+    parser.add_argument("--commission", type=float, default=0.0005)
+    parser.add_argument("--slippage", type=float, default=0.0002)
+    parser.add_argument("--leverage", type=float, default=3.0)
+    parser.add_argument("--confined", action="store_true", help="do not set SAFE_EXEC_ALLOW_NO_LANDLOCK")
+    parser.add_argument("--dry-run", action="store_true", help="print the matrix and exit")
+    args = parser.parse_args(argv)
+
+    variants = build_variants()
+    if args.list_variants:
+        for item in variants:
+            print(f"{item['id']:<16} {item['title']}")
+        return 0
+    if args.variants:
+        wanted = {name.strip() for name in args.variants.split(",") if name.strip()}
+        known = {item["id"] for item in variants}
+        if wanted - known:
+            raise SystemExit(f"unknown variant(s): {sorted(wanted - known)}\nknown: {sorted(known)}")
+        variants = [item for item in variants if item["id"] in wanted]
+
+    bases = [item.strip().upper() for item in args.symbols.split(",") if item.strip()]
+    print(f"{len(variants)} variants x {len(bases)} symbols = {len(variants) * len(bases)} backtests")
+    if args.dry_run:
+        print(json.dumps([{k: v for k, v in item.items() if k != 'params'} for item in variants],
+                         ensure_ascii=False, indent=2))
+        return 0
+
+    _prepare_runtime(confined=args.confined)
+    import pandas as pd  # noqa: F401  (import after sys.path setup)
+
+    data_dir = Path(args.data_dir)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    frames = {}
+    for base in bases:
+        frame = load_frame(data_dir, base, fetch=args.fetch, start=args.start, end=args.end,
+                           exchange=args.exchange)
+        frames[base] = frame
+        print(f"[data  ] {base}: {len(frame)} bars {frame.index[0]} .. {frame.index[-1]}")
+
+    rows = []
+    for variant in variants:
+        for base in bases:
+            instrument = f"Crypto:{base}/{QUOTE}@swap"
+            code = _code_for(instrument)
+            started = time.time()
+            result = run_one(code, instrument, frames[base], variant["params"], args)
+            metrics = _metrics(result)
+            rows.append({"variant": variant["id"], "symbol": base, **metrics})
+            print(
+                f"[run   ] {variant['id']:<16} {base:<4} "
+                f"ret={metrics['return']:>8.2%} dd={metrics['max_dd']:>8.2%} "
+                f"trades={int(metrics['closed_trades']):>4} fills={int(metrics['executions']):>4} "
+                f"({time.time() - started:.1f}s)"
+            )
+
+    csv_path = out_dir / "delphi_local_results.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    report = _render(rows, bases)
+    md_path = out_dir / "delphi_local_summary.md"
+    md_path.write_text(report, encoding="utf-8")
+    print(f"\nwrote {csv_path}\nwrote {md_path}\n")
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
