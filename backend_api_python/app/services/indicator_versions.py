@@ -1,5 +1,7 @@
 """Indicator code version history helpers."""
 
+from app.tenancy.context import require_tenant
+from app.tenancy.scoping import scope
 from app.utils.db import get_db_connection
 
 
@@ -17,10 +19,13 @@ def insert_indicator_version(cur, indicator_id: int, user_id: int, name: str, de
     cur.execute(
         """
         INSERT INTO qd_indicator_code_versions
-          (indicator_id, user_id, version_no, name, description, code, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, NOW())
+          (indicator_id, user_id, tenant_id, version_no, name, description, code, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
         """,
-        (indicator_id, user_id, version_no, name or "", description or "", code or ""),
+        (
+            indicator_id, user_id, int(require_tenant().tenant_id),
+            version_no, name or "", description or "", code or "",
+        ),
     )
     return version_no
 
@@ -29,22 +34,25 @@ def list_versions(user_id: int, indicator_id: int) -> tuple[bool, list]:
     """Return indicator versions when the indicator belongs to the user."""
     with get_db_connection() as db:
         cur = db.cursor()
+        clause, params = scope("i")
         cur.execute(
-            "SELECT id FROM qd_indicator_codes WHERE id = ? AND user_id = ?",
-            (indicator_id, user_id),
+            f"SELECT i.id FROM qd_indicator_codes i WHERE i.id = ? AND {clause}",
+            (indicator_id, *params),
         )
         if not cur.fetchone():
             cur.close()
             return False, []
         cur.execute(
-            """
-            SELECT id, indicator_id, version_no, name, description, created_at
-            FROM qd_indicator_code_versions
-            WHERE indicator_id = ? AND user_id = ?
-            ORDER BY version_no DESC
+            f"""
+            SELECT v.id, v.indicator_id, v.user_id, v.version_no, v.name, v.description, v.created_at
+            FROM qd_indicator_code_versions v
+            JOIN qd_indicator_codes i ON i.id = v.indicator_id
+            WHERE v.indicator_id = ? AND {clause}
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
+            ORDER BY v.version_no DESC
             LIMIT 100
             """,
-            (indicator_id, user_id),
+            (indicator_id, *params, int(user_id)),
         )
         rows = cur.fetchall() or []
         db.commit()
@@ -53,16 +61,20 @@ def list_versions(user_id: int, indicator_id: int) -> tuple[bool, list]:
 
 
 def get_version(user_id: int, version_id: int) -> dict | None:
-    """Return one saved version for the user."""
+    """Return one saved version the caller may see."""
+    clause, params = scope("i")
     with get_db_connection() as db:
         cur = db.cursor()
         cur.execute(
-            """
-            SELECT id, indicator_id, version_no, name, description, code, created_at
-            FROM qd_indicator_code_versions
-            WHERE id = ? AND user_id = ?
+            f"""
+            SELECT v.id, v.indicator_id, v.user_id, v.version_no, v.name, v.description, v.code,
+                   v.created_at
+            FROM qd_indicator_code_versions v
+            JOIN qd_indicator_codes i ON i.id = v.indicator_id
+            WHERE v.id = ? AND {clause}
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
             """,
-            (version_id, user_id),
+            (version_id, *params, int(user_id)),
         )
         row = cur.fetchone()
         db.commit()
@@ -72,16 +84,19 @@ def get_version(user_id: int, version_id: int) -> dict | None:
 
 def restore_version(user_id: int, version_id: int, now_ts: int) -> dict | None:
     """Restore one version and record the restore as a new version."""
+    clause, params = scope("i")
     with get_db_connection() as db:
         cur = db.cursor()
         cur.execute(
-            """
+            f"""
             SELECT v.indicator_id, v.name, v.description, v.code
             FROM qd_indicator_code_versions v
             JOIN qd_indicator_codes i ON i.id = v.indicator_id
-            WHERE v.id = ? AND v.user_id = ? AND i.user_id = ?
+            WHERE v.id = ? AND {clause}
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
+              AND (i.is_buy IS NULL OR i.is_buy = 0)
             """,
-            (version_id, user_id, user_id),
+            (version_id, *params, int(user_id)),
         )
         row = cur.fetchone()
         if not row:
@@ -93,12 +108,12 @@ def restore_version(user_id: int, version_id: int, now_ts: int) -> dict | None:
         description = row.get("description") or ""
         code = row.get("code") or ""
         cur.execute(
-            """
-            UPDATE qd_indicator_codes
+            f"""
+            UPDATE qd_indicator_codes AS i
             SET name = ?, description = ?, code = ?, updatetime = ?, updated_at = NOW()
-            WHERE id = ? AND user_id = ?
+            WHERE i.id = ? AND {clause} AND (i.is_buy IS NULL OR i.is_buy = 0)
             """,
-            (name, description, code, now_ts, indicator_id, user_id),
+            (name, description, code, now_ts, indicator_id, *params),
         )
         version_no = insert_indicator_version(cur, indicator_id, user_id, name, description, code)
         db.commit()

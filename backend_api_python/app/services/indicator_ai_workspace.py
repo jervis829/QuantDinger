@@ -12,6 +12,8 @@ import re
 from typing import Any
 
 from app.services.ai_copilot_context import merge_session_summary
+
+from app.tenancy.scoping import scope
 from app.utils.db import get_db_connection
 
 
@@ -156,6 +158,18 @@ def ensure_tables(cur) -> None:
         )
         """
     )
+    # Tenancy rollout: the canonical schema and migration add this column, but
+    # deployments that skip auto-migrate still hit this guard first, so the
+    # runtime path must be able to serve tenant-scoped writes too.
+    for table in (
+        "qd_ai_workspace_threads",
+        "qd_ai_workspace_messages",
+        "qd_ai_workspace_changes",
+    ):
+        cur.execute(
+            f"ALTER TABLE {table} "
+            "ADD COLUMN IF NOT EXISTS tenant_id INTEGER REFERENCES qd_tenants(id) ON DELETE CASCADE"
+        )
     for ddl in (
         "CREATE INDEX IF NOT EXISTS idx_qd_ai_workspace_threads_asset ON qd_ai_workspace_threads(user_id, asset_type, asset_id)",
         "CREATE INDEX IF NOT EXISTS idx_qd_ai_workspace_messages_thread ON qd_ai_workspace_messages(thread_id, id)",
@@ -165,15 +179,22 @@ def ensure_tables(cur) -> None:
 
 
 def _owned_indicator(cur, user_id: int, indicator_id: int) -> dict:
+    """Load an indicator the caller may discuss with the AI assistant.
+
+    Authored indicators are visible to the tenant; purchased ones are visible
+    only to the buyer (their code is licensed, not shared).
+    """
+    clause = scope("i")
     cur.execute(
-        """
-        SELECT id, user_id, name, description, code,
-               COALESCE(is_buy, 0) AS is_buy,
-               COALESCE(is_encrypted, 0) AS is_encrypted
-        FROM qd_indicator_codes
-        WHERE id = ? AND user_id = ?
+        f"""
+        SELECT i.id, i.user_id, i.tenant_id, i.name, i.description, i.code,
+               COALESCE(i.is_buy, 0) AS is_buy,
+               COALESCE(i.is_encrypted, 0) AS is_encrypted
+        FROM qd_indicator_codes i
+        WHERE i.id = ? AND {clause.sql}
+          AND (COALESCE(i.is_buy, 0) = 0 OR i.user_id = ?)
         """,
-        (int(indicator_id), int(user_id)),
+        clause.with_params(int(indicator_id), int(user_id)),
     )
     indicator = _row(cur.fetchone())
     if not indicator:
@@ -205,11 +226,14 @@ def _get_or_create_thread(cur, user_id: int, indicator: dict) -> dict:
     cur.execute(
         """
         INSERT INTO qd_ai_workspace_threads
-          (user_id, asset_type, asset_id, title, created_at, updated_at)
-        VALUES (?, ?, ?, ?, NOW(), NOW())
+          (user_id, tenant_id, asset_type, asset_id, title, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, NOW(), NOW())
         RETURNING *
         """,
-        (int(user_id), ASSET_TYPE, int(indicator["id"]), str(indicator.get("name") or "")[:255]),
+        (
+            int(user_id), int(scope().params[0]), ASSET_TYPE, int(indicator["id"]),
+            str(indicator.get("name") or "")[:255],
+        ),
     )
     return _row(cur.fetchone())
 
@@ -309,13 +333,14 @@ def begin_turn(user_id: int, indicator_id: int, prompt: str, intent: str = "modi
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, created_at)
-            VALUES (?, ?, 'user', ?, ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, created_at)
+            VALUES (?, ?, ?, 'user', ?, ?, NOW())
             RETURNING id
             """,
             (
                 int(thread["id"]),
                 int(user_id),
+                int(scope().params[0]),
                 clean_prompt,
                 "question" if clean_intent == "discussion" else "change_request",
             ),
@@ -362,11 +387,11 @@ def complete_discussion_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, metadata_json, created_at)
-            VALUES (?, ?, 'assistant', ?, 'discussion', ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, metadata_json, created_at)
+            VALUES (?, ?, ?, 'assistant', ?, 'discussion', ?, NOW())
             RETURNING id, created_at
             """,
-            (thread_id, int(user_id), clean_answer, _json_dumps(metadata)),
+            (thread_id, int(user_id), int(scope().params[0]), clean_answer, _json_dumps(metadata)),
         )
         assistant_row = _row(cur.fetchone())
         cur.execute("UPDATE qd_ai_workspace_threads SET updated_at = NOW() WHERE id = ?", (thread_id,))
@@ -415,15 +440,16 @@ def complete_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_changes
-              (thread_id, user_id, asset_type, asset_id, base_code_hash,
+              (thread_id, user_id, tenant_id, asset_type, asset_id, base_code_hash,
                candidate_code, change_summary_json, validation_json, status,
                created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NOW(), NOW())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NOW(), NOW())
             RETURNING id, created_at
             """,
             (
                 thread_id,
                 int(user_id),
+                int(scope().params[0]),
                 ASSET_TYPE,
                 indicator_id,
                 code_hash(base_code),
@@ -437,11 +463,13 @@ def complete_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, change_id, metadata_json, created_at)
-            VALUES (?, ?, 'assistant', ?, 'candidate', ?, ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, change_id,
+               metadata_json, created_at)
+            VALUES (?, ?, ?, 'assistant', ?, 'candidate', ?, ?, NOW())
             RETURNING id, created_at
             """,
-            (thread_id, int(user_id), assistant_text, change_id, _json_dumps(summary)),
+            (thread_id, int(user_id), int(scope().params[0]), assistant_text, change_id,
+             _json_dumps(summary)),
         )
         assistant_row = _row(cur.fetchone())
         cur.execute("UPDATE qd_ai_workspace_threads SET updated_at = NOW() WHERE id = ?", (thread_id,))

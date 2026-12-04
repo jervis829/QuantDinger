@@ -200,9 +200,16 @@ def seed_builtin_indicators_for_new_user(db: Any, user_id: int) -> int:
     """
     注册成功后写入示例指标包。若该用户已有锚点名称指标则跳过（幂等）。
     返回本次插入条数。
+
+    Seeded rows belong to the user's personal tenant: indicator reads are
+    tenant-scoped, so a row without ``tenant_id`` would be invisible to the
+    user it was created for.
     """
     if not user_id:
         return 0
+    from app.services.tenant_service import ensure_personal_tenant
+
+    personal_tenant_id = int(ensure_personal_tenant(int(user_id)))
     now = int(time.time())
     cur = db.cursor()
     try:
@@ -223,13 +230,14 @@ def seed_builtin_indicators_for_new_user(db: Any, user_id: int) -> int:
             cur.execute(
                 """
                 INSERT INTO qd_indicator_codes
-                  (user_id, is_buy, end_time, name, code, description,
+                  (user_id, tenant_id, is_buy, end_time, name, code, description,
                    publish_to_community, pricing_type, price, preview_image, vip_free, review_status,
-                   createtime, updatetime, created_at, updated_at)
-                VALUES (?, 0, 1, ?, ?, ?, 0, 'free', 0, '', FALSE, NULL, ?, ?, NOW(), NOW())
+                   asset_type, createtime, updatetime, created_at, updated_at)
+                VALUES (?, ?, 0, 1, ?, ?, ?, 0, 'free', 0, '', FALSE, NULL, 'indicator', ?, ?, NOW(), NOW())
                 """,
                 (
                     user_id,
+                    personal_tenant_id,
                     spec["name"],
                     spec["code"],
                     spec["description"],

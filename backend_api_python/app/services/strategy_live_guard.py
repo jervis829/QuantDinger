@@ -1,6 +1,7 @@
 from typing import Any, Dict, Optional, Tuple
 
 from app.routes.strategy_services import get_strategy_service
+from app.tenancy.context import bind_row_tenant
 from app.services.strategy_direction import (
     direction_mode_allows,
     direction_mode_from_manifest,
@@ -92,10 +93,19 @@ def resolve_strategy_direction_mode(strategy: Dict[str, Any]) -> str:
             or trading_config.get("script_source_version_id")
             or 0
         )
-        source = get_script_source_service().get_version(
-            source_version_id,
-            user_id=int(strategy.get("user_id") or 0),
-        ) if source_version_id > 0 else None
+        if source_version_id > 0:
+            # Called from the runtime as well as from requests: bind the
+            # strategy's own tenant so the lookup is scoped identically in both.
+            with bind_row_tenant(
+                int(strategy.get("user_id") or 0),
+                strategy.get("tenant_id"),
+            ):
+                source = get_script_source_service().get_version(
+                    source_version_id,
+                    user_id=int(strategy.get("user_id") or 0),
+                )
+        else:
+            source = None
         if not source or int(source.get("source_id") or 0) != source_id:
             return ""
         code = str((source or {}).get("code") or "")

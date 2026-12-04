@@ -8,6 +8,7 @@ from flask import g, jsonify, request
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
 from app.services.billing_service import get_billing_service
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -86,6 +87,7 @@ def _refund_ai_review_credits(
 
 @strategy_blp.route('/strategies/review-report', methods=['POST'])
 @login_required
+@tenant_required()
 def get_strategy_review_report():
     """Build an AI-assisted strategy review report from factual trade records."""
     billing = None
@@ -173,6 +175,7 @@ def get_strategy_review_report():
 
 @strategy_blp.route('/strategies/review-report/history', methods=['GET'])
 @login_required
+@tenant_required()
 def get_strategy_review_report_history():
     """List or load saved AI strategy review reports."""
     try:

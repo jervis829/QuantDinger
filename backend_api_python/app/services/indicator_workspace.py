@@ -7,6 +7,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.services.indicator_default_template import build_default_indicator_template
+from app.tenancy.context import require_tenant
+from app.tenancy.scoping import scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.utils.safe_exec import validate_code_safety
@@ -142,14 +144,19 @@ def save_user_indicator(
     with get_db_connection() as db:
         cur = db.cursor()
         if iid > 0:
+            # A tenant member may edit an authored indicator of the tenant.
+            # Purchased indicators (is_buy = 1) are excluded: they are another
+            # author's licensed code and are read-only for everyone.
+            clause, params = scope("i")
             cur.execute(
-                """
-                UPDATE qd_indicator_codes
+                f"""
+                UPDATE qd_indicator_codes AS i
                 SET name = ?, code = ?, description = ?, asset_type = ?,
-                    updatetime = ?, updated_at = NOW()
-                WHERE id = ? AND user_id = ? AND (is_buy IS NULL OR is_buy = 0)
+                    updatetime = ?, updated_at = NOW(),
+                    tenant_id = COALESCE(i.tenant_id, ?)
+                WHERE i.id = ? AND {clause} AND (i.is_buy IS NULL OR i.is_buy = 0)
                 """,
-                (name, raw, description, asset_type, now, iid, int(user_id)),
+                (name, raw, description, asset_type, now, int(require_tenant().tenant_id), iid, *params),
             )
             if cur.rowcount == 0:
                 cur.close()
@@ -158,12 +165,13 @@ def save_user_indicator(
             cur.execute(
                 """
                 INSERT INTO qd_indicator_codes
-                  (user_id, is_buy, end_time, name, code, description,
+                  (user_id, tenant_id, is_buy, end_time, name, code, description,
                    publish_to_community, pricing_type, price, preview_image, vip_free, asset_type,
                    createtime, updatetime, created_at, updated_at)
-                VALUES (?, 0, 1, ?, ?, ?, 0, 'free', 0, '', FALSE, ?, ?, ?, NOW(), NOW())
+                VALUES (?, ?, 0, 1, ?, ?, ?, 0, 'free', 0, '', FALSE, ?, ?, ?, NOW(), NOW())
                 """,
-                (int(user_id), name, raw, description, asset_type, now, now),
+                (int(user_id), int(require_tenant().tenant_id), name, raw, description,
+                 asset_type, now, now),
             )
             iid = int(cur.lastrowid or 0)
         db.commit()
@@ -175,18 +183,23 @@ def save_user_indicator(
 
 def list_user_indicators(user_id: int, *, limit: int = 50) -> List[Dict[str, Any]]:
     limit = max(1, min(int(limit or 50), 200))
+    clause, params = scope("i")
     with get_db_connection() as db:
         cur = db.cursor()
+        # The IDE list shows the tenant's authored work plus the caller's own
+        # purchases. Marketplace listings (published by other authors) belong
+        # in the community browser, not in a user's IDE list.
         cur.execute(
-            """
-            SELECT id, user_id, is_buy, name, description, code,
-                   COALESCE(asset_type, 'indicator') as asset_type,
-                   createtime, updatetime
-            FROM qd_indicator_codes
-            WHERE user_id = ?
-            ORDER BY id DESC
+            f"""
+            SELECT i.id, i.user_id, i.tenant_id, i.is_buy, i.name, i.description, i.code,
+                   COALESCE(i.asset_type, 'indicator') as asset_type,
+                   i.createtime, i.updatetime
+            FROM qd_indicator_codes i
+            WHERE {clause}
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
+            ORDER BY i.id DESC
             """,
-            (int(user_id),),
+            (*params, int(user_id)),
         )
         rows = cur.fetchall() or []
         cur.close()
@@ -215,13 +228,16 @@ def list_user_indicators(user_id: int, *, limit: int = 50) -> List[Dict[str, Any
 def get_user_indicator(user_id: int, indicator_id: int) -> Optional[Dict[str, Any]]:
     with get_db_connection() as db:
         cur = db.cursor()
+        clause, params = scope("i")
         cur.execute(
-            """
-            SELECT id, user_id, is_buy, name, code, description, createtime, updatetime
-            FROM qd_indicator_codes
-            WHERE id = ? AND user_id = ?
+            f"""
+            SELECT i.id, i.user_id, i.tenant_id, i.is_buy, i.name, i.code, i.description,
+                   i.createtime, i.updatetime
+            FROM qd_indicator_codes i
+            WHERE i.id = ? AND {clause}
+              AND (COALESCE(i.publish_to_community, 0) = 0 OR i.user_id = ?)
             """,
-            (int(indicator_id), int(user_id)),
+            (int(indicator_id), *params, int(user_id)),
         )
         row = cur.fetchone()
         cur.close()

@@ -10,6 +10,7 @@ from flask import g, jsonify, request
 
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 
@@ -175,6 +176,7 @@ def _repair_guard(strategy_id, user_id, symbol):
 
 @strategy_blp.route('/strategies/position-ownership', methods=['GET'])
 @login_required
+@tenant_required()
 def get_position_ownership():
     strategy_id = request.args.get("id", type=int)
     if not strategy_id:
@@ -210,6 +212,7 @@ def get_position_ownership():
 
 @strategy_blp.route('/strategies/position-ownership/repair', methods=['POST'])
 @login_required
+@tenant_required()
 def repair_position_ownership_route():
     payload = dict(request.get_json(silent=True) or {})
     try:

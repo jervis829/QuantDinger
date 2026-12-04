@@ -48,6 +48,8 @@ class _SingleRowCursor:
 
 
 def test_indicator_params_query_is_scoped_to_owner_or_approved_public_listing(monkeypatch):
+    from app.tenancy.context import TenantContext, bind_tenant_context
+
     cursor = _SingleRowCursor()
     monkeypatch.setattr(
         indicator_params_module,
@@ -55,14 +57,18 @@ def test_indicator_params_query_is_scoped_to_owner_or_approved_public_listing(mo
         lambda: _Connection(cursor),
     )
 
-    result = indicator_params_module.get_indicator_params(91, user_id=7)
+    # Authoring reads are tenant-scoped: the predicate now combines the tenant
+    # clause with the caller's own purchased rows.
+    with bind_tenant_context(TenantContext(3, "personal", "p-7", "Solo", "owner", 7)):
+        result = indicator_params_module.get_indicator_params(91, user_id=7)
 
     assert result is None
     sql, params = cursor.statements[0]
-    assert "user_id = %s" in sql
+    assert "tenant_id = ?" in sql
+    assert "user_id = ?" in sql
     assert "publish_to_community = 1" in sql
     assert "review_status = 'approved'" in sql
-    assert params == (91, 7)
+    assert params == (91, 3, 7)
 
 
 def test_indicator_params_route_uses_current_user_and_hides_foreign_ids(app, monkeypatch):

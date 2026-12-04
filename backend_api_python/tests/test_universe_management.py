@@ -131,11 +131,19 @@ def test_delete_manual_removes_only_an_owned_editable_universe(monkeypatch):
 
     monkeypatch.setattr(universe_module, "get_db_connection", fake_connection)
 
-    result = UniverseService().delete_manual(7, 42)
+    # Universes are tenant-owned; user 7 acts in personal tenant 3.
+    from app.tenancy.context import TenantContext, bind_tenant_context
+
+    with bind_tenant_context(TenantContext(3, "personal", "p-7", "Solo", "owner", 7)):
+        result = UniverseService().delete_manual(7, 42)
 
     assert result == {"id": 42, "code": "personal-42"}
     assert any(sql == "DELETE FROM qd_universes WHERE id = ?" for sql, _ in statements)
     assert connection.committed is True
+    # The ownership check itself is tenant-scoped, not just a user match.
+    visibility_sql = statements[0][0]
+    assert "(tenant_id = ? OR (tenant_id IS NULL AND user_id = ?))" in visibility_sql
+    assert statements[0][1] == (42, 3, 7)
 
 
 def test_system_member_edit_preserves_history_before_effective_date():

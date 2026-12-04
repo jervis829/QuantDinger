@@ -94,6 +94,24 @@ def test_executor_strategy_create_and_start_routes(client, monkeypatch):
     monkeypatch.setattr(strategy_routes, "get_strategy_service", lambda: strategies)
     monkeypatch.setattr(strategy_routes, "get_trading_executor", lambda: executor)
 
+    # The routes are tenant-scoped; this test has no database, so resolve a
+    # fixed context for the acting user.
+    from app.tenancy import context as tenant_context
+    from app.tenancy.context import TenantContext
+
+    monkeypatch.setattr(
+        tenant_context,
+        "ensure_context",
+        lambda user_id: TenantContext(
+            tenant_id=1,
+            tenant_type="personal",
+            slug="p-7",
+            name="Executor Test",
+            role="owner",
+            user_id=int(user_id),
+        ),
+    )
+
     headers = _auth_headers(monkeypatch)
     created_ids = []
     for executor_type in ("grid", "dca", "martingale", "layered_martingale"):

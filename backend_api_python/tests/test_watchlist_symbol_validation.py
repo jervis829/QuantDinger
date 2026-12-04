@@ -86,16 +86,21 @@ def test_watchlist_persists_only_a_logical_asset(monkeypatch):
     )
     monkeypatch.setattr(watchlist, "get_db_connection", lambda: conn)
 
-    ok, message = watchlist.add_watchlist_item(7, asset_id=41)
+    # Watchlists are tenant-owned: personal tenant 3 for user 7.
+    from app.tenancy.context import bind_tenant_context, TenantContext
+
+    with bind_tenant_context(TenantContext(3, "personal", "p-7", "Solo", "owner", 7)):
+        ok, message = watchlist.add_watchlist_item(7, asset_id=41)
 
     assert ok is True
     assert message == "success"
     assert conn.committed is True
-    sql, params = conn.cursor_obj.executed[0]
-    assert "INSERT INTO qd_watchlist (user_id, asset_id" in " ".join(sql.split())
-    assert "exchange_id" not in sql
-    assert "market_type" not in sql
-    assert params == (7, 41)
+    insert_sql, insert_params = conn.cursor_obj.executed[1]
+    assert "INSERT INTO qd_watchlist (user_id, tenant_id, asset_id" in " ".join(insert_sql.split())
+    assert insert_params == (7, 3, 41)
+    # Only the logical asset is persisted; no venue/product binding columns.
+    assert "exchange_id" not in insert_sql
+    assert "market_type" not in insert_sql
 
 
 def test_watchlist_requires_a_catalog_asset_id():
@@ -112,14 +117,21 @@ def test_default_watchlist_seed_resolves_catalog_assets(monkeypatch):
         "_DEFAULT_WATCHLIST",
         [("Crypto", "BTC/USDT", "Bitcoin")],
     )
+    # Seeded rows belong to the new user's personal tenant.
+    from app.services import tenant_service
+
+    monkeypatch.setattr(
+        tenant_service, "ensure_personal_tenant", lambda user_id, **kw: 33
+    )
 
     user_service._seed_default_watchlist(conn, 9)
 
     assert conn.committed is True
     sql, params = conn.cursor_obj.executed[0]
     assert "FROM qd_market_assets" in sql
-    assert "ON CONFLICT (user_id, asset_id) DO NOTHING" in " ".join(sql.split())
-    assert params == (9, "Crypto", "BTC/USDT")
+    assert "INSERT INTO qd_watchlist (user_id, tenant_id, asset_id" in " ".join(sql.split())
+    assert "ON CONFLICT (tenant_id, asset_id) WHERE tenant_id IS NOT NULL DO NOTHING" in " ".join(sql.split())
+    assert params == (9, 33, "Crypto", "BTC/USDT")
 
 
 def test_runtime_resolution_uses_account_exchange_and_requested_product(monkeypatch):

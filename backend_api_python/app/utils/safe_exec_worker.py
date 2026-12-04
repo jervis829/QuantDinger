@@ -21,6 +21,7 @@ import types
 from typing import Any
 
 
+_ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
 _TYPE_KEY = "__quantdinger_sandbox_type__"
 _STRATEGY_TYPE_KEY = "__quantdinger_strategy_type__"
 _DEFAULT_OUTPUT_LIMIT = 32 * 1024 * 1024
@@ -75,6 +76,40 @@ def _system_library_roots(base_dir: Path) -> list[Path]:
     return roots
 
 
+def _allow_no_landlock() -> bool:
+    """Whether the operator accepted running without filesystem confinement."""
+    return str(os.environ.get(_ALLOW_NO_LANDLOCK_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _landlock_failure(abi: int, error: int) -> str:
+    """Explain a missing Landlock ABI in terms an operator can act on.
+
+    ``errno`` 38 is ENOSYS and 95 is EOPNOTSUPP: both mean the kernel does not
+    implement ``landlock_create_ruleset`` at all. The most common cause is a
+    container runtime that ships its own kernel without
+    ``CONFIG_SECURITY_LANDLOCK`` - Docker Desktop for macOS is the usual one.
+    """
+    if abi >= 1:
+        return ""
+    if error in (38, 95):
+        return (
+            f"Landlock is unavailable (errno={error}): this kernel does not implement "
+            "landlock_create_ruleset. Docker Desktop for macOS ships a LinuxKit kernel "
+            "built without CONFIG_SECURITY_LANDLOCK, so strategy and indicator code "
+            "cannot run there. Either run the backend on a Linux kernel that enables "
+            f"Landlock (Ubuntu 22.04+, Debian 12+), or set {_ALLOW_NO_LANDLOCK_ENV}=1 to "
+            "run with seccomp only. That removes filesystem confinement: strategy code "
+            "could then read files the backend can read, including /app/.env."
+        )
+    return (
+        f"Landlock is unavailable (errno={error}). Check "
+        "/sys/kernel/security/lsm for 'landlock', or set "
+        f"{_ALLOW_NO_LANDLOCK_ENV}=1 to run with seccomp only."
+    )
+
+
 def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
     """Deny application, secret, procfs, and arbitrary host-file access on Linux."""
     if not sys.platform.startswith("linux"):
@@ -111,7 +146,15 @@ def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
     abi = int(syscall(create_ruleset_nr, 0, 0, create_version))
     if abi < 1:
         error = ctypes.get_errno()
-        raise RuntimeError(f"Landlock is unavailable (errno={error})")
+        if _allow_no_landlock():
+            sys.stderr.write(
+                f"WARNING: {_ALLOW_NO_LANDLOCK_ENV} is set; running without filesystem "
+                f"confinement (Landlock errno={error}). Untrusted code can read this "
+                "container's files, including /app/.env.\n"
+            )
+            sys.stderr.flush()
+            return
+        raise RuntimeError(_landlock_failure(abi, error))
 
     handled = (
         execute | write_file | read_file | read_dir | remove_dir | remove_file

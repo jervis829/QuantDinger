@@ -140,6 +140,10 @@ def test_hidden_purchased_indicator_is_rejected_before_ai_workspace_access():
             }
 
     import pytest
+    from app.tenancy.context import TenantContext, bind_tenant_context
 
-    with pytest.raises(PermissionError, match="indicator_source_hidden"):
-        _owned_indicator(Cursor(), 7, 91)
+    # The lookup itself is tenant-scoped; the encrypted-code guard is what this
+    # test is about, so provide the caller's personal tenant.
+    with bind_tenant_context(TenantContext(3, "personal", "p-7", "Solo", "owner", 7)):
+        with pytest.raises(PermissionError, match="indicator_source_hidden"):
+            _owned_indicator(Cursor(), 7, 91)

@@ -24,6 +24,7 @@ from app.events.bar_clock import (
     supports_bar_close_events,
 )
 from app.events.kafka import build_runtime_event_bus
+from app.tenancy.context import bind_row_tenant
 from app.services.script_source import get_script_source_service
 from app.services.ai_decision_context import build_strategy_decision_context
 from app.services.market_context import (
@@ -3164,10 +3165,29 @@ class TradingExecutor:
         )
         if source_version_id <= 0:
             raise RuntimeError("strategyV2.sourceVersionRequired")
-        source = get_script_source_service().get_version(
-            source_version_id,
-            user_id=int(strategy.get("user_id") or 0),
-        )
+        # Runtime code loading happens in a worker: bind the strategy's own
+        # tenant so the source lookup runs under the same ownership the row was
+        # published with. Binding is best effort - if the owner has no personal
+        # tenant yet the read still runs owner-scoped, which is never wider.
+        try:
+            with bind_row_tenant(
+                int(strategy.get("user_id") or 0),
+                strategy.get("tenant_id"),
+            ):
+                source = get_script_source_service().get_version(
+                    source_version_id,
+                    user_id=int(strategy.get("user_id") or 0),
+                )
+        except Exception as exc:  # noqa: BLE001 - binding is best effort
+            logger.debug(
+                "tenant binding skipped for strategy %s source load: %s",
+                strategy.get("id"),
+                type(exc).__name__,
+            )
+            source = get_script_source_service().get_version(
+                source_version_id,
+                user_id=int(strategy.get("user_id") or 0),
+            )
         if not source or int(source.get("source_id") or 0) != source_id:
             raise RuntimeError("strategyV2.sourceVersionNotFound")
         code = str((source or {}).get("code") or "").strip()

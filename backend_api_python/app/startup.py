@@ -204,6 +204,40 @@ def _schedule_post_restore_position_sync() -> None:
     threading.Thread(target=_run, name="PostRestorePositionSync", daemon=True).start()
 
 
+def _log_sandbox_isolation() -> None:
+    """State once, at startup, how untrusted strategy code will be confined.
+
+    Without this the mode is only visible when a strategy runs, which makes a
+    deliberately downgraded sandbox indistinguishable from a misconfigured one.
+    """
+    try:
+        from app.utils.safe_exec import ALLOW_NO_LANDLOCK_ENV, sandbox_isolation_status
+
+        status = sandbox_isolation_status()
+    except Exception as exc:  # pragma: no cover - never block boot
+        logger.warning("Sandbox isolation status unavailable: %s", exc)
+        return
+    if status["filesystem_confinement"]:
+        logger.info(
+            "Sandbox isolation: landlock ABI=%s + seccomp for strategy and indicator code",
+            status["landlock_abi"],
+        )
+    elif status["allow_no_landlock"]:
+        logger.warning(
+            "Sandbox isolation: seccomp only. This kernel has no Landlock and %s is "
+            "set, so strategy code can read any file the backend can read, including "
+            "/app/.env. Never expose this instance to other users.",
+            ALLOW_NO_LANDLOCK_ENV,
+        )
+    else:
+        logger.error(
+            "Sandbox isolation: unavailable. This kernel has no Landlock, so every "
+            "strategy and indicator run will fail. Use a kernel built with "
+            "CONFIG_SECURITY_LANDLOCK (Ubuntu 22.04+, Debian 12+); Docker Desktop for "
+            "macOS has none. See docs/architecture/SANDBOX_ISOLATION.md.",
+        )
+
+
 def run_startup_hooks(app: Flask) -> None:
     """Start only the services assigned to the current process role."""
     skip_hooks = os.getenv("SKIP_STARTUP_HOOKS", "").strip().lower() in (
@@ -211,6 +245,7 @@ def run_startup_hooks(app: Flask) -> None:
     )
     if skip_hooks:
         return
+    _log_sandbox_isolation()
     role = current_process_role()
     if role in {ProcessRole.API, ProcessRole.CELERY}:
         logger.info("No process-local background services for role=%s", role.value)

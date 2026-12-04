@@ -46,6 +46,8 @@ reliability requirements.
 | Change concurrent or durable work | [Concurrency model](CONCURRENCY_MODEL.md) |
 | Decide which process owns work | [Process roles](PROCESS_ROLES_AND_TASKS.md) |
 | Deploy or scale the event runtime | [Distributed runtime scaling](../deployment/DISTRIBUTED_RUNTIME_SCALING.md) |
+| Run untrusted strategy code, or deploy on macOS/NAS | [Sandbox isolation requirements](SANDBOX_ISOLATION.md) |
+| Add or change organization/tenant behaviour | [Tenancy model](TENANCY.md), [ownership inventory](TENANT_DATA_OWNERSHIP.md), [isolation tests](TENANT_ISOLATION_TESTS.md) |
 | Review the proposed V6 100K-strategy architecture | [V6 hyperscale architecture plan](V6_HYPERSCALE_ARCHITECTURE_PLAN.md) |
 | Add routes, adapters, tasks, or services | [Extension guide](EXTENSION_GUIDE.md) |
 | Change an HTTP contract | [API conventions](API_CONVENTIONS.md) |

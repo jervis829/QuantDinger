@@ -28,6 +28,7 @@ from app.services.strategy_v2 import (
     inspect_strategy_v2,
 )
 from app.services.strategy_v2.factor_benchmark import FactorBenchmarkEngine
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 from app.utils import agent_jobs
@@ -215,6 +216,7 @@ def _submit_backtest_job(payload: dict[str, Any], user_id: int) -> dict[str, Any
 
 @backtest_center_blp.route("/jobs", methods=["POST"])
 @login_required
+@tenant_required()
 def create_strategy_backtest_job():
     try:
         payload = request.get_json(silent=True) or {}
@@ -268,6 +270,7 @@ def cancel_strategy_backtest_job(job_id: str):
 
 @backtest_center_blp.route("/run", methods=["POST"])
 @login_required
+@tenant_required()
 def run_strategy_backtest():
     try:
         payload = request.get_json(silent=True) or {}

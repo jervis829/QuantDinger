@@ -23,6 +23,7 @@ from app.services.indicator_ai_workspace import (
     code_hash,
     ensure_tables,
 )
+from app.tenancy.context import require_tenant
 from app.utils.db import get_db_connection
 
 
@@ -99,11 +100,11 @@ def _get_or_create_thread(cur, user_id: int, source: dict) -> dict:
     cur.execute(
         """
         INSERT INTO qd_ai_workspace_threads
-          (user_id, asset_type, asset_id, title, created_at, updated_at)
-        VALUES (?, ?, ?, ?, NOW(), NOW())
+          (user_id, tenant_id, asset_type, asset_id, title, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, NOW(), NOW())
         RETURNING *
         """,
-        (int(user_id), asset_type, source_id, title),
+        (int(user_id), int(require_tenant().tenant_id), asset_type, source_id, title),
     )
     return _row(cur.fetchone())
 
@@ -170,13 +171,14 @@ def begin_strategy_ai_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, created_at)
-            VALUES (?, ?, 'user', ?, ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, created_at)
+            VALUES (?, ?, ?, 'user', ?, ?, NOW())
             RETURNING id
             """,
             (
                 int(thread["id"]),
                 int(user_id),
+                int(require_tenant().tenant_id),
                 clean_prompt,
                 "question" if clean_intent == "discussion" else "change_request",
             ),
@@ -216,11 +218,12 @@ def complete_strategy_discussion_turn(*, user_id: int, workspace: dict, answer: 
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, metadata_json, created_at)
-            VALUES (?, ?, 'assistant', ?, 'discussion', ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, metadata_json, created_at)
+            VALUES (?, ?, ?, 'assistant', ?, 'discussion', ?, NOW())
             RETURNING id, created_at
             """,
-            (thread_id, int(user_id), clean_answer, _json_dumps(metadata)),
+            (thread_id, int(user_id), int(require_tenant().tenant_id),
+             clean_answer, _json_dumps(metadata)),
         )
         assistant_row = _row(cur.fetchone())
         cur.execute("UPDATE qd_ai_workspace_threads SET updated_at = NOW() WHERE id = ?", (thread_id,))
@@ -272,15 +275,16 @@ def complete_strategy_candidate_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_changes
-              (thread_id, user_id, asset_type, asset_id, base_code_hash,
+              (thread_id, user_id, tenant_id, asset_type, asset_id, base_code_hash,
                candidate_code, change_summary_json, validation_json, status,
                created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NOW(), NOW())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NOW(), NOW())
             RETURNING id, created_at
             """,
             (
                 thread_id,
                 int(user_id),
+                int(require_tenant().tenant_id),
                 asset_type,
                 int(source["id"]),
                 code_hash(base_code),
@@ -294,11 +298,13 @@ def complete_strategy_candidate_turn(
         cur.execute(
             """
             INSERT INTO qd_ai_workspace_messages
-              (thread_id, user_id, role, content, message_type, change_id, metadata_json, created_at)
-            VALUES (?, ?, 'assistant', ?, 'candidate', ?, ?, NOW())
+              (thread_id, user_id, tenant_id, role, content, message_type, change_id,
+               metadata_json, created_at)
+            VALUES (?, ?, ?, 'assistant', ?, 'candidate', ?, ?, NOW())
             RETURNING id, created_at
             """,
-            (thread_id, int(user_id), assistant_text, change_id, _json_dumps(summary)),
+            (thread_id, int(user_id), int(require_tenant().tenant_id),
+             assistant_text, change_id, _json_dumps(summary)),
         )
         assistant_row = _row(cur.fetchone())
         cur.execute("UPDATE qd_ai_workspace_threads SET updated_at = NOW() WHERE id = ?", (thread_id,))

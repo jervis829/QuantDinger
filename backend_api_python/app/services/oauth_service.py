@@ -672,6 +672,16 @@ class OAuthService:
                 except Exception as ind_err:
                     logger.warning(f"Builtin indicators seed failed for OAuth user {user_id}: {ind_err}")
 
+                # Provision the personal tenant so the seeded indicators and
+                # every later tenant-scoped write have an owner from the first
+                # request. Best effort: the service also creates it lazily.
+                try:
+                    from app.services.tenant_service import ensure_personal_tenant
+
+                    ensure_personal_tenant(int(user_id), display_name=name or username)
+                except Exception as tenant_err:
+                    logger.warning(f"Personal tenant provisioning failed for OAuth user {user_id}: {tenant_err}")
+
                 # Grant registration bonus credits for OAuth-created users
                 # Keep consistent with email/password registration flows (auth.py).
                 try:

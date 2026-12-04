@@ -21,6 +21,7 @@ FAST_ANALYSIS = "FastAnalysis"
 GLOBAL_MARKET = "GlobalMarket"
 AI_CHAT = "AIChat"
 QUICK_TRADE = "QuickTrade"
+TENANT = "Tenant"
 IBKR = "IBKR"
 ALPACA = "Alpaca"
 FORTHRIGHT = "Forthright"
@@ -47,6 +48,7 @@ ALL_TAGS = [
     {"name": GLOBAL_MARKET, "description": "Global market overview (Public)"},
     {"name": AI_CHAT, "description": "Legacy AI chat compatibility (Internal)"},
     {"name": QUICK_TRADE, "description": "Manual quick trade (Internal)"},
+    {"name": TENANT, "description": "Organizations, members, and invitations (Internal)"},
     {"name": IBKR, "description": "Interactive Brokers adapter (Internal)"},
     {"name": ALPACA, "description": "Alpaca adapter (Internal)"},
     {"name": FORTHRIGHT, "description": "Forthright adapter (Internal)"},

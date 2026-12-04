@@ -7,6 +7,8 @@ from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.services.universe import UniverseError, get_universe_service
 from app.utils.auth import admin_required, login_required
+from app.tenancy.decorators import tenant_required
+from app.tenancy.errors import TenantError
 from app.utils.logger import get_logger
 
 
@@ -24,9 +26,12 @@ def _failure(exc: UniverseError):
 
 @universe_blp.route("", methods=["GET"])
 @login_required
+@tenant_required()
 def list_universes():
     try:
         return _success(get_universe_service().list_universes(g.user_id))
+    except TenantError as exc:
+        return _failure(exc)
     except Exception:
         logger.exception("list universes failed")
         return jsonify({"code": 0, "msg": "universe.listFailed", "data": None}), 500
@@ -34,6 +39,7 @@ def list_universes():
 
 @universe_blp.route("", methods=["POST"])
 @login_required
+@tenant_required()
 def create_universe():
     try:
         payload = request.get_json(silent=True) or {}
@@ -50,6 +56,7 @@ def create_universe():
 
 @universe_blp.route("/<int:universe_id>/clone", methods=["POST"])
 @login_required
+@tenant_required()
 def clone_universe(universe_id: int):
     try:
         payload = request.get_json(silent=True) or {}
@@ -239,6 +246,7 @@ def sync_system_universes():
 
 @universe_blp.route("/<int:universe_id>", methods=["GET"])
 @login_required
+@tenant_required()
 def get_universe(universe_id: int):
     try:
         return _success(get_universe_service().get_universe(g.user_id, universe_id))
@@ -251,6 +259,7 @@ def get_universe(universe_id: int):
 
 @universe_blp.route("/<int:universe_id>", methods=["DELETE"])
 @login_required
+@tenant_required()
 def delete_universe(universe_id: int):
     try:
         return _success(get_universe_service().delete_manual(g.user_id, universe_id))
@@ -263,6 +272,7 @@ def delete_universe(universe_id: int):
 
 @universe_blp.route("/<int:universe_id>/members", methods=["GET"])
 @login_required
+@tenant_required()
 def get_universe_members(universe_id: int):
     try:
         members = get_universe_service().resolve_members(
@@ -280,6 +290,7 @@ def get_universe_members(universe_id: int):
 
 @universe_blp.route("/<int:universe_id>/members", methods=["PUT"])
 @login_required
+@tenant_required()
 def replace_universe_members(universe_id: int):
     try:
         payload = request.get_json(silent=True) or {}
@@ -298,6 +309,7 @@ def replace_universe_members(universe_id: int):
 
 @universe_blp.route("/<int:universe_id>/snapshots", methods=["POST"])
 @login_required
+@tenant_required()
 def create_universe_snapshot(universe_id: int):
     try:
         payload = request.get_json(silent=True) or {}

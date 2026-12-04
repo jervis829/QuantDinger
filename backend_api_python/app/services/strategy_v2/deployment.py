@@ -18,6 +18,8 @@ from app.services.strategy_direction import (
     direction_mode_position_side,
     normalize_direction_mode,
 )
+from app.tenancy.context import current_tenant_id
+from app.tenancy.scoping import ownership_scope
 from app.utils.db import get_db_connection
 from app.utils.trading_venue_visibility import is_trading_venue_enabled
 
@@ -340,6 +342,10 @@ class StrategyV2DeploymentService:
             "quote_currency": quote_currency,
             "ai_decision_filter": bool(payload.get("aiDecisionFilter")),
         })
+        # A strategy created from a request is owned by the acting tenant; one
+        # created by a migration or a worker keeps NULL and is attributed by
+        # the backfill, which resolves it to the owner's personal tenant.
+        created_tenant_id = current_tenant_id()
         market_category = manifest.markets[0] if len(manifest.markets) == 1 else "Mixed"
         exchange_config = {"credential_id": credential_id, "exchange_id": exchange_id} if credential_id else {}
 
@@ -360,16 +366,17 @@ class StrategyV2DeploymentService:
                 source_version_id,
             )
             if strategy_id:
+                ownership = ownership_scope(int(user_id))
                 cur.execute(
-                    """
+                    f"""
                     UPDATE qd_strategies_trading
                     SET strategy_name = ?, market_category = ?, execution_mode = ?, notification_config = ?,
                         symbol = ?, timeframe = ?, initial_capital = ?, leverage = ?, market_type = ?,
                         exchange_config = ?, trading_config = ?, source_version_id = ?, strategy_type = 'StrategyV2',
                         updated_at = NOW()
-                    WHERE id = ? AND user_id = ?
+                    WHERE id = ? AND {ownership.sql}
                     """,
-                    (*values, int(strategy_id), int(user_id)),
+                    (*values, int(strategy_id), *ownership.params),
                 )
                 if not cur.rowcount:
                     raise StrategyV2ContractError("strategyV2.strategyNotFound")
@@ -378,12 +385,12 @@ class StrategyV2DeploymentService:
                 cur.execute(
                     """
                     INSERT INTO qd_strategies_trading
-                      (user_id, strategy_name, strategy_type, market_category, execution_mode,
+                      (user_id, tenant_id, strategy_name, strategy_type, market_category, execution_mode,
                        notification_config, status, symbol, timeframe, initial_capital, leverage,
                        market_type, exchange_config, trading_config, source_version_id, created_at, updated_at)
-                    VALUES (?, ?, 'StrategyV2', ?, ?, ?, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                    VALUES (?, ?, ?, 'StrategyV2', ?, ?, ?, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
                     """,
-                    (int(user_id), *values),
+                    (int(user_id), created_tenant_id, *values),
                 )
                 deployment_id = int(cur.lastrowid or 0)
             db.commit()

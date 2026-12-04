@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from app.tenancy.context import current_tenant_id
+from app.tenancy.scoping import ownership_scope
 from app.utils.db import get_db_connection
 
 from .contract import strategy_source_code_hash
@@ -20,8 +22,11 @@ class StrategyBacktestRepository:
         source_id: int,
         code_hash: str = "",
     ) -> bool:
-        where = ["user_id = ?", "source_id = ?", "status = 'success'"]
-        params: list[Any] = [int(user_id), int(source_id)]
+        # A cached "we already backtested this" hit is team knowledge: if a
+        # teammate ran the same source, there is nothing to recompute.
+        ownership = ownership_scope(int(user_id))
+        where = [ownership.sql, "source_id = ?", "status = 'success'"]
+        params: list[Any] = [*ownership.params, int(source_id)]
         normalized_hash = str(code_hash or "").strip()
         if normalized_hash:
             where.append("code_hash = ?")
@@ -63,16 +68,17 @@ class StrategyBacktestRepository:
             cur.execute(
                 """
                 INSERT INTO qd_backtest_runs
-                (user_id, strategy_id, source_id, strategy_name, market, symbol, market_type,
+                (user_id, tenant_id, strategy_id, source_id, strategy_name, market, symbol, market_type,
                  timeframe, start_date, end_date, initial_capital, commission, slippage, leverage,
                  params_json, manifest_json, engine_version, code_hash, status, error_message,
                  result_json, result_compacted, total_return, win_rate, total_trades, total_executions,
                  max_drawdown, sharpe_ratio, result_status, data_kind, benchmark_total_return,
                  summary_backfilled, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', '', ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, NOW())
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', '', ?, TRUE, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, NOW())
                 """,
                 (
                     int(user_id),
+                    current_tenant_id(),
                     int(strategy_id) if strategy_id is not None else None,
                     int(source_id) if source_id is not None else 0,
                     str(strategy_name or ""),
@@ -130,8 +136,9 @@ class StrategyBacktestRepository:
         market: str = "",
         timeframe: str = "",
     ) -> list[dict[str, Any]]:
-        where = ["user_id = ?"]
-        params: list[Any] = [int(user_id)]
+        ownership = ownership_scope(int(user_id))
+        where = [ownership.sql]
+        params: list[Any] = [*ownership.params]
         for clause, value in (
             ("strategy_id = ?", strategy_id),
             ("source_id = ?", source_id),
@@ -163,20 +170,21 @@ class StrategyBacktestRepository:
         return [self._hydrate_summary(row) for row in rows]
 
     def get_run(self, *, user_id: int, run_id: int) -> Optional[dict[str, Any]]:
+        run_ownership = ownership_scope(int(user_id))
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+                f"""
                 SELECT id, user_id, strategy_id, source_id, strategy_name, market, symbol, market_type, timeframe,
                        start_date, end_date, initial_capital, commission, slippage, leverage,
                        params_json, manifest_json, engine_version, code_hash, status,
-                       CASE WHEN result_compacted THEN result_json ELSE '{}' END AS result_json,
+                       CASE WHEN result_compacted THEN result_json ELSE '{{}}' END AS result_json,
                        result_compacted, total_return, win_rate, total_trades, total_executions,
                        result_status, data_kind, benchmark_total_return, max_drawdown, sharpe_ratio, created_at
                 FROM qd_backtest_runs
-                WHERE id = ? AND user_id = ?
+                WHERE id = ? AND {run_ownership.sql}
                 """,
-                (int(run_id), int(user_id)),
+                (int(run_id), *run_ownership.params),
             )
             row = cur.fetchone()
             fallback_result = None
@@ -674,16 +682,17 @@ class FactorResearchRepository:
             cur.execute(
                 """
                 INSERT INTO qd_factor_research_runs
-                (user_id, source_id, source_name, universe_id, universe_name, research_mode,
+                (user_id, tenant_id, source_id, source_name, universe_id, universe_name, research_mode,
                  market, timeframe, start_date, end_date,
                  factor_id, groups_count, holding_period, commission, slippage,
                  neutralize_industry, universe_size, manifest_json, code_hash, result_json,
                  rank_ic, icir, coverage, net_long_short_return, observation_count,
                  summary_backfilled, status, error_message, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'success', '', NOW())
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, 'success', '', NOW())
                 """,
                 (
-                    int(user_id), int(source_id) if source_id else None, str(source_name or ""),
+                    int(user_id), current_tenant_id(),
+                    int(source_id) if source_id else None, str(source_name or ""),
                     int(universe_id) if universe_id else None, str(universe_name or ""),
                     str(research_mode or "strategy"), str(market or ""),
                     str(timeframe or ""), str(start_date), str(end_date), str(factor_id or ""),
@@ -713,8 +722,9 @@ class FactorResearchRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        where = ["user_id = ?"]
-        params: list[Any] = [int(user_id)]
+        ownership = ownership_scope(int(user_id))
+        where = [ownership.sql]
+        params: list[Any] = [*ownership.params]
         if source_id is not None:
             where.append("source_id = ?")
             params.append(int(source_id))
@@ -779,19 +789,20 @@ class FactorResearchRepository:
         ]
 
     def get_run(self, *, user_id: int, run_id: int) -> Optional[dict[str, Any]]:
+        run_ownership = ownership_scope(int(user_id))
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+                f"""
                 SELECT id, user_id, source_id, source_name, universe_id, universe_name,
                        research_mode, market, timeframe, start_date,
                        end_date, factor_id, groups_count, holding_period, commission, slippage,
                        neutralize_industry, universe_size, manifest_json, code_hash, result_json,
                        status, created_at
                 FROM qd_factor_research_runs
-                WHERE id = ? AND user_id = ?
+                WHERE id = ? AND {run_ownership.sql}
                 """,
-                (int(run_id), int(user_id)),
+                (int(run_id), *run_ownership.params),
             )
             row = cur.fetchone()
             cur.close()

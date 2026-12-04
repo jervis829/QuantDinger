@@ -13,6 +13,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.services.strategy_params import canonical_strategy_param_schema
+from app.tenancy.context import require_tenant
+from app.tenancy.scoping import ownership_scope, scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 
@@ -99,8 +101,46 @@ def _ensure_script_metadata_header(code: str, title: str, description: str) -> s
 
 
 
+def _tenant_id() -> int:
+    """Active tenant id, or fail closed when there is no context."""
+    return int(require_tenant().tenant_id)
+
+
+def _read_scope(user_id: int) -> tuple[str, tuple]:
+    """Ownership predicate for a read that names the acting user.
+
+    Reads are reachable from the trading runtime as well as from requests. With
+    a tenant active the caller sees the team's shared sources; without one the
+    predicate collapses to the caller's own rows, which is never wider. The
+    explicit ``user_id`` in every caller already pins the licence rule.
+    """
+    clause = ownership_scope(int(user_id), "s")
+    return clause.sql, clause.params
+
+
+def _is_licensed_source(row: Optional[Dict[str, Any]]) -> bool:
+    """Return whether a source row carries a marketplace licence.
+
+    A source copied from a purchase is licensed to one buyer. Its code and its
+    row must never be shared with a team: sharing the row would hand a paid
+    artifact to teammates who never bought it. The origin column is the
+    authoritative signal; ``metadata.code_hidden`` is only a display hint.
+    """
+    if not row:
+        return False
+    if row.get("source_marketplace_indicator_id") is not None:
+        return True
+    metadata = _json_dict(row.get("metadata"))
+    return bool(metadata.get("from_marketplace"))
+
+
 class ScriptSourceService:
-    """CRUD and delivery helpers for script strategy source code."""
+    """CRUD and delivery helpers for script strategy source code.
+
+    Ownership follows the tenant rollout: authored scripts belong to the active
+    tenant and are shared with its members; marketplace purchases stay private
+    to the buyer (see ``_is_licensed_source``).
+    """
 
     def _insert_version(
         self,
@@ -127,13 +167,14 @@ class ScriptSourceService:
         cur.execute(
             """
             INSERT INTO qd_script_source_versions
-              (source_id, user_id, version_no, name, description, code,
+              (source_id, user_id, tenant_id, version_no, name, description, code,
                template_key, param_schema, metadata, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, NOW())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, NOW())
             """,
             (
                 int(source_id),
                 int(user_id),
+                int(require_tenant().tenant_id),
                 version_no,
                 name or "",
                 description or "",
@@ -198,54 +239,72 @@ class ScriptSourceService:
         return [self._template_row(row) for row in rows if row]
 
     def list_sources(self, user_id: int) -> List[Dict[str, Any]]:
+        clause, params = scope("s")
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
-                SELECT id, user_id, name, description, code, asset_type, template_key, param_schema,
-                       source_marketplace_indicator_id, source_script_source_id,
-                       visibility, status, metadata, created_at, updated_at
-                FROM qd_script_sources
-                WHERE user_id = ?
-                ORDER BY updated_at DESC, id DESC
+                f"""
+                SELECT s.id, s.user_id, s.tenant_id, s.name, s.description, s.code,
+                       s.asset_type, s.template_key, s.param_schema,
+                       s.source_marketplace_indicator_id, s.source_script_source_id,
+                       s.visibility, s.status, s.metadata, s.created_at, s.updated_at
+                FROM qd_script_sources s
+                WHERE {clause}
+                ORDER BY s.updated_at DESC, s.id DESC
                 """,
-                (int(user_id),),
+                params,
             )
             rows = cur.fetchall()
             cur.close()
         return [self._row(row) for row in rows if row]
 
     def get_source(self, source_id: int, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Fetch one source the caller may see.
+
+        ``user_id`` is the acting user. When omitted the active tenant context
+        supplies it, which keeps internal callers (workers, marketplace copy
+        paths) explicit about who they act for.
+
+        A licensed source is only returned to the user who bought it. It is
+        filtered on ``user_id`` regardless of tenant: teammates in the same
+        organization never inherit a purchase.
+        """
+        clause, params = scope("s")
+        select = """
+            SELECT s.id, s.user_id, s.tenant_id, s.name, s.description, s.code,
+                   s.asset_type, s.template_key, s.param_schema,
+                   s.source_marketplace_indicator_id, s.source_script_source_id,
+                   s.visibility, s.status, s.metadata, s.created_at, s.updated_at
+            FROM qd_script_sources s
+        """
         with get_db_connection() as db:
             cur = db.cursor()
             if user_id is None:
-                cur.execute(
-                    """
-                    SELECT id, user_id, name, description, code, asset_type, template_key, param_schema,
-                           source_marketplace_indicator_id, source_script_source_id,
-                           visibility, status, metadata, created_at, updated_at
-                    FROM qd_script_sources
-                    WHERE id = ?
-                    """,
-                    (int(source_id),),
-                )
+                cur.execute(f"{select} WHERE s.id = ? AND {clause}", (int(source_id), *params))
             else:
+                # Explicit caller: constrain to that user's own rows before the
+                # tenant predicate, so a stale context cannot widen the scope.
                 cur.execute(
-                    """
-                    SELECT id, user_id, name, description, code, asset_type, template_key, param_schema,
-                           source_marketplace_indicator_id, source_script_source_id,
-                           visibility, status, metadata, created_at, updated_at
-                    FROM qd_script_sources
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (int(source_id), int(user_id)),
+                    f"{select} WHERE s.id = ? AND s.user_id = ? AND {clause}",
+                    (int(source_id), int(user_id), *params),
                 )
             row = cur.fetchone()
             cur.close()
-        return self._row(row)
+        result = self._row(row)
+        if result is None:
+            return None
+        if _is_licensed_source(result) and user_id is not None and int(result.get("user_id") or 0) != int(user_id):
+            return None
+        return result
 
     def create_source(self, payload: Dict[str, Any]) -> int:
-        user_id = int(payload.get("user_id") or 1)
+        # The owner comes from the authenticated context. Payload-supplied
+        # user ids are accepted only as an internal hint and can never silently
+        # fall back to user 1 (the pre-tenancy default).
+        context = require_tenant()
+        payload_user = payload.get("user_id")
+        user_id = int(payload_user) if payload_user else int(context.user_id)
+        tenant_id = int(context.tenant_id)
         name = str(payload.get("name") or payload.get("strategy_name") or "Untitled Script").strip() or "Untitled Script"
         code = str(payload.get("code") or "")
         description = str(payload.get("description") or "")
@@ -264,13 +323,14 @@ class ScriptSourceService:
             cur.execute(
                 """
                 INSERT INTO qd_script_sources
-                  (user_id, name, description, code, asset_type, template_key, param_schema,
+                  (user_id, tenant_id, name, description, code, asset_type, template_key, param_schema,
                    source_marketplace_indicator_id, source_script_source_id,
                    visibility, status, metadata, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::jsonb, NOW(), NOW())
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::jsonb, NOW(), NOW())
                 """,
                 (
                     user_id,
+                    tenant_id,
                     name,
                     description,
                     code,
@@ -304,6 +364,9 @@ class ScriptSourceService:
         existing = self.get_source(source_id, user_id=user_id)
         if not existing:
             return False
+        # Licensed code has exactly one editor: the buyer.
+        if _is_licensed_source(existing) and int(existing.get("user_id") or 0) != int(user_id):
+            return False
         name = str(payload.get("name") or payload.get("strategy_name") or existing.get("name") or "Untitled Script").strip()
         code = str(payload.get("code") if payload.get("code") is not None else existing.get("code") or "")
         description = str(payload.get("description") if payload.get("description") is not None else existing.get("description") or "")
@@ -320,14 +383,16 @@ class ScriptSourceService:
             else payload.get("assetType", existing.get("asset_type") or "script")
         )
 
+        update_scope = scope("s")
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
-                UPDATE qd_script_sources
+                f"""
+                UPDATE qd_script_sources AS s
                 SET name = ?, description = ?, code = ?, asset_type = ?, template_key = ?,
-                    param_schema = ?::jsonb, metadata = ?::jsonb, updated_at = NOW()
-                WHERE id = ? AND user_id = ?
+                    param_schema = ?::jsonb, metadata = ?::jsonb,
+                    tenant_id = COALESCE(s.tenant_id, ?), updated_at = NOW()
+                WHERE s.id = ? AND s.user_id = ? AND {update_scope.sql}
                 """,
                 (
                     name,
@@ -337,8 +402,10 @@ class ScriptSourceService:
                     template_key,
                     _json_dump(param_schema),
                     _json_dump(metadata),
+                    _tenant_id(),
                     int(source_id),
                     int(user_id),
+                    *update_scope.params,
                 ),
             )
             ok = cur.rowcount > 0
@@ -359,18 +426,27 @@ class ScriptSourceService:
         return ok
 
     def list_versions(self, source_id: int, user_id: int) -> tuple[bool, List[Dict[str, Any]]]:
+        clause, params = scope("s")
         with get_db_connection() as db:
             cur = db.cursor()
-            cur.execute("SELECT id FROM qd_script_sources WHERE id = ? AND user_id = ?", (int(source_id), int(user_id)))
+            cur.execute(
+                f"SELECT s.id FROM qd_script_sources s WHERE s.id = ? AND {clause}",
+                (int(source_id), *params),
+            )
             if not cur.fetchone():
                 cur.close()
                 return False, []
+            # Version history is shared with the source it belongs to, so it
+            # follows the same tenant rule as the source row.
             cur.execute(
                 """
-                SELECT id, source_id, user_id, version_no, name, description, template_key, created_at
-                FROM qd_script_source_versions
-                WHERE source_id = ? AND user_id = ?
-                ORDER BY version_no DESC
+                SELECT v.id, v.source_id, v.user_id, v.version_no, v.name, v.description,
+                       v.template_key, v.created_at
+                FROM qd_script_source_versions v
+                JOIN qd_script_sources s ON s.id = v.source_id
+                WHERE v.source_id = ?
+                  AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
+                ORDER BY v.version_no DESC
                 LIMIT 100
                 """,
                 (int(source_id), int(user_id)),
@@ -383,14 +459,20 @@ class ScriptSourceService:
     def get_version(self, version_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         with get_db_connection() as db:
             cur = db.cursor()
+            # A version is visible when its source is visible *and* either the
+            # source is unlicensed or the caller is the buyer.
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
-                SELECT id, source_id, user_id, version_no, name, description, code,
-                       template_key, param_schema, metadata, created_at
-                FROM qd_script_source_versions
-                WHERE id = ? AND user_id = ?
+                f"""
+                SELECT v.id, v.source_id, v.user_id, v.version_no, v.name, v.description, v.code,
+                       v.template_key, v.param_schema, v.metadata, v.created_at
+                FROM qd_script_source_versions v
+                JOIN qd_script_sources s ON s.id = v.source_id
+                WHERE v.id = ?
+                  AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
+                  AND {ownership}
                 """,
-                (int(version_id), int(user_id)),
+                (int(version_id), int(user_id), *scope_params),
             )
             row = cur.fetchone()
             db.commit()
@@ -400,16 +482,20 @@ class ScriptSourceService:
     def get_latest_version(self, source_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         with get_db_connection() as db:
             cur = db.cursor()
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
-                SELECT id, source_id, user_id, version_no, name, description, code,
-                       template_key, param_schema, metadata, created_at
-                FROM qd_script_source_versions
-                WHERE source_id = ? AND user_id = ?
-                ORDER BY version_no DESC
+                f"""
+                SELECT v.id, v.source_id, v.user_id, v.version_no, v.name, v.description, v.code,
+                       v.template_key, v.param_schema, v.metadata, v.created_at
+                FROM qd_script_source_versions v
+                JOIN qd_script_sources s ON s.id = v.source_id
+                WHERE v.source_id = ?
+                  AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
+                  AND {ownership}
+                ORDER BY v.version_no DESC
                 LIMIT 1
                 """,
-                (int(source_id), int(user_id)),
+                (int(source_id), int(user_id), *scope_params),
             )
             row = cur.fetchone()
             cur.close()
@@ -418,15 +504,18 @@ class ScriptSourceService:
     def restore_version(self, version_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         with get_db_connection() as db:
             cur = db.cursor()
+            ownership, scope_params = _read_scope(int(user_id))
             cur.execute(
-                """
+                f"""
                 SELECT v.source_id, v.name, v.description, v.code, v.template_key,
                        v.param_schema, v.metadata
                 FROM qd_script_source_versions v
                 JOIN qd_script_sources s ON s.id = v.source_id
-                WHERE v.id = ? AND v.user_id = ? AND s.user_id = ?
+                WHERE v.id = ?
+                  AND (? = s.user_id OR s.source_marketplace_indicator_id IS NULL)
+                  AND {ownership}
                 """,
-                (int(version_id), int(user_id), int(user_id)),
+                (int(version_id), int(user_id), *scope_params),
             )
             row = self._version_row(cur.fetchone())
             if not row:
@@ -480,9 +569,25 @@ class ScriptSourceService:
         return restored
 
     def delete_source(self, source_id: int, user_id: int) -> bool:
+        # Deleting is a write: an active tenant member may remove a shared
+        # source, but a licensed source can only be removed by its buyer.
+        clause, params = scope("s")
         with get_db_connection() as db:
             cur = db.cursor()
-            cur.execute("DELETE FROM qd_script_sources WHERE id = ? AND user_id = ?", (int(source_id), int(user_id)))
+            cur.execute(
+                f"SELECT s.user_id, s.source_marketplace_indicator_id FROM qd_script_sources s "
+                f"WHERE s.id = ? AND {clause}",
+                (int(source_id), *params),
+            )
+            row = cur.fetchone()
+            if not row:
+                cur.close()
+                return False
+            licensed = row.get("source_marketplace_indicator_id") is not None
+            if licensed and int(row.get("user_id") or 0) != int(user_id):
+                cur.close()
+                return False
+            cur.execute("DELETE FROM qd_script_sources WHERE id = ?", (int(source_id),))
             ok = cur.rowcount > 0
             db.commit()
             cur.close()

@@ -13,6 +13,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
+from app.tenancy.scoping import ownership_scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.services.fast_analysis import get_fast_analysis_service
@@ -254,22 +255,24 @@ def _get_positions_for_monitor(position_ids: List[int] = None, user_id: int = No
             cur = db.cursor()
             if position_ids:
                 placeholders = ','.join(['?' for _ in position_ids])
+                position_scope = ownership_scope(int(effective_user_id))
                 cur.execute(
                     f"""
                     SELECT id, market, symbol, name, side, quantity, entry_price, group_name
                     FROM qd_manual_positions
-                    WHERE user_id = ? AND id IN ({placeholders})
+                    WHERE {position_scope.sql} AND id IN ({placeholders})
                     """,
-                    [effective_user_id] + list(position_ids)
+                    [*position_scope.params, *position_ids]
                 )
             else:
+                position_scope = ownership_scope(int(effective_user_id))
                 cur.execute(
-                    """
+                    f"""
                     SELECT id, market, symbol, name, side, quantity, entry_price, group_name
                     FROM qd_manual_positions
-                    WHERE user_id = ?
+                    WHERE {position_scope.sql}
                     """,
-                    (effective_user_id,)
+                    position_scope.params
                 )
             rows = cur.fetchall() or []
             cur.close()
@@ -1392,16 +1395,16 @@ def run_single_monitor(
     """
     try:
         effective_user_id = user_id if user_id is not None else DEFAULT_USER_ID
-
+        monitor_scope = ownership_scope(int(effective_user_id))
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+                f"""
                 SELECT id, user_id, name, position_ids, monitor_type, config, notification_config
                 FROM qd_position_monitors
-                WHERE id = ? AND user_id = ?
+                WHERE id = ? AND {monitor_scope.sql}
                 """,
-                (monitor_id, effective_user_id)
+                (monitor_id, *monitor_scope.params)
             )
             row = cur.fetchone()
             cur.close()
@@ -1434,15 +1437,21 @@ def run_single_monitor(
             # Rule 4: symbol deleted from watchlist, skip.
             still_in_watchlist = False
             try:
+                # Workers have no request context: resolve the monitor owner's
+                # personal tenant explicitly rather than trusting user_id alone.
+                from app.services.tenant_service import ensure_personal_tenant
+
+                monitor_tenant_id = ensure_personal_tenant(int(monitor_user_id))
                 with get_db_connection() as db:
                     cur = db.cursor()
                     wl_sql = """
                         SELECT 1
                         FROM qd_watchlist w
                         JOIN qd_market_assets a ON a.id = w.asset_id
-                        WHERE w.user_id = ? AND UPPER(a.symbol) = ?
+                        WHERE (w.tenant_id = ? OR (w.tenant_id IS NULL AND w.user_id = ?))
+                          AND UPPER(a.symbol) = ?
                     """
-                    wl_args: list = [monitor_user_id, target_sym]
+                    wl_args: list = [monitor_tenant_id, monitor_user_id, target_sym]
                     if target_mkt:
                         wl_sql += " AND a.market = ?"
                         wl_args.append(target_mkt)
@@ -1784,15 +1793,16 @@ def notify_strategy_signal_for_positions(market: str, symbol: str, signal_type: 
             )
             return
 
+        symbol_scope = ownership_scope(int(user_id))
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+                f"""
                 SELECT id, user_id, market, symbol, name, side, quantity, entry_price, group_name
                 FROM qd_manual_positions
-                WHERE user_id = ? AND symbol = ?
+                WHERE {symbol_scope.sql} AND symbol = ?
                 """,
-                (user_id, symbol),
+                (*symbol_scope.params, symbol),
             )
             positions = cur.fetchall() or []
             cur.close()

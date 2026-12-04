@@ -795,6 +795,8 @@ tags:
   description: Legacy AI chat compatibility (Internal)
 - name: QuickTrade
   description: Manual quick trade (Internal)
+- name: Tenant
+  description: Organizations, members, and invitations (Internal)
 - name: IBKR
   description: Interactive Brokers adapter (Internal)
 - name: Alpaca
@@ -9784,4 +9786,568 @@ paths:
       operationId: postApiQuickTradePositionProtection
       summary: Post Api Quick Trade Position Protection
       x-visibility: private
+  /api/tenants:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: List the organizations (and personal workspace) the user belongs to.
+      tags:
+      - Tenant
+      operationId: getApiTenants
+      x-visibility: internal
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Create an organization; the caller becomes its owner.
+      tags:
+      - Tenant
+      operationId: postApiTenants
+      x-visibility: internal
+  /api/tenants/current:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Return the tenant the request is acting in.
+      description: 'Honours ``X-Tenant-Id``; falls back to the personal tenant. A
+        selection the
+
+        caller does not belong to returns 403 rather than a default tenant, so a
+
+        client can never silently read a different workspace.'
+      tags:
+      - Tenant
+      operationId: getApiTenantsCurrent
+      x-visibility: internal
+  /api/tenants/{tenant_id}:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: getApiTenantsTenantId
+      summary: Get Api Tenants Tenant Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    put:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: putApiTenantsTenantId
+      summary: Put Api Tenants Tenant Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    patch:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: patchApiTenantsTenantId
+      summary: Patch Api Tenants Tenant Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    delete:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: deleteApiTenantsTenantId
+      summary: Delete Api Tenants Tenant Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+  /api/tenants/{tenant_id}/members:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: getApiTenantsTenantIdMembers
+      summary: Get Api Tenants Tenant Id Members
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: postApiTenantsTenantIdMembers
+      summary: Post Api Tenants Tenant Id Members
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+  /api/tenants/{tenant_id}/members/{user_id}:
+    put:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: putApiTenantsTenantIdMembersUserId
+      summary: Put Api Tenants Tenant Id Members User Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    patch:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: patchApiTenantsTenantIdMembersUserId
+      summary: Patch Api Tenants Tenant Id Members User Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    - in: path
+      name: user_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    delete:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: deleteApiTenantsTenantIdMembersUserId
+      summary: Delete Api Tenants Tenant Id Members User Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+  /api/tenants/{tenant_id}/transfer-ownership:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: postApiTenantsTenantIdTransferOwnership
+      summary: Post Api Tenants Tenant Id Transfer Ownership
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+  /api/tenants/{tenant_id}/invites:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: getApiTenantsTenantIdInvites
+      summary: Get Api Tenants Tenant Id Invites
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Create an invitation.
+      description: 'The accept token is returned **once** in this response. It is
+        also emailed
+
+        when SMTP is configured. If delivery fails the response still succeeds and
+
+        reports ``email_sent: false`` so an operator can copy the link manually.'
+      tags:
+      - Tenant
+      operationId: postApiTenantsTenantIdInvites
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+  /api/tenants/{tenant_id}/invites/{invite_id}:
+    delete:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: deleteApiTenantsTenantIdInvitesInviteId
+      summary: Delete Api Tenants Tenant Id Invites Invite Id
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: invite_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    - in: path
+      name: invite_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+  /api/tenants/{tenant_id}/invites/{invite_id}/resend:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      tags:
+      - Tenant
+      operationId: postApiTenantsTenantIdInvitesInviteIdResend
+      summary: Post Api Tenants Tenant Id Invites Invite Id Resend
+      parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: invite_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      x-visibility: internal
+    parameters:
+    - in: path
+      name: tenant_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    - in: path
+      name: invite_id
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+  /api/tenants/invites/preview:
+    get:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: 'Public: show which organization an invitation link is for.'
+      tags:
+      - Tenant
+      operationId: getApiTenantsInvitesPreview
+      x-visibility: internal
+  /api/tenants/invites/accept:
+    post:
+      responses:
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanErrorEnvelope'
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HumanSuccessEnvelope'
+      summary: Accept an invitation for the signed-in user.
+      description: 'The invitation email must match the account email; a forwarded
+        link is
+
+        rejected by the service layer.'
+      tags:
+      - Tenant
+      operationId: postApiTenantsInvitesAccept
+      x-visibility: internal
 openapi: 3.0.3

@@ -3,6 +3,7 @@
 import re
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from app.tenancy.scoping import scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 
@@ -302,20 +303,25 @@ class IndicatorCaller:
             with get_db_connection() as db:
                 cursor = db.cursor()
                 
+                # Visibility: the caller's tenant, the caller's own purchases,
+                # or a public community listing. A teammate's shared indicator
+                # must resolve here too, otherwise strategy bindings break for
+                # everyone except its author.
+                scope_sql, scope_args = _authoring_visibility(self.user_id)
                 if isinstance(indicator_ref, int):
-                    cursor.execute("""
-                        SELECT id, code FROM qd_indicator_codes 
-                        WHERE id = %s AND (user_id = %s OR publish_to_community = 1)
-                    """, (indicator_ref, self.user_id))
+                    cursor.execute(f"""
+                        SELECT id, code FROM qd_indicator_codes
+                        WHERE id = ? AND {scope_sql}
+                    """, (indicator_ref, *scope_args))
                 else:
-                    cursor.execute("""
-                        SELECT id, code FROM qd_indicator_codes 
-                        WHERE name = %s AND user_id = %s
+                    cursor.execute(f"""
+                        SELECT id, code FROM qd_indicator_codes
+                        WHERE name = ? AND {scope_sql}
                         UNION
-                        SELECT id, code FROM qd_indicator_codes 
-                        WHERE name = %s AND publish_to_community = 1
+                        SELECT id, code FROM qd_indicator_codes
+                        WHERE name = ? AND publish_to_community = 1
                         LIMIT 1
-                    """, (str(indicator_ref), self.user_id, str(indicator_ref)))
+                    """, (str(indicator_ref), *scope_args, str(indicator_ref)))
                 
                 row = cursor.fetchone()
                 cursor.close()
@@ -327,6 +333,22 @@ class IndicatorCaller:
         except Exception as e:
             logger.error(f"Error fetching indicator code: {e}")
             return None, None
+
+
+def _authoring_visibility(user_id: int) -> Tuple[str, tuple]:  # noqa: ARG001 - part of the call contract
+    """SQL predicate + params for "indicators this caller may authoring-read".
+
+    Tenant-authored indicators are visible to every member of the acting
+    tenant; purchased indicators stay with their buyer. Legacy rows without a
+    tenant remain visible to their original owner only.
+    """
+    clause = scope("i")
+    # The clause already matches on the acting user, which covers the
+    # "purchased" half of the predicate (a purchase is always the caller's).
+    return (
+        f"({clause.sql} AND (COALESCE(i.is_buy, 0) = 0 OR i.user_id = ?))",
+        clause.params,
+    )
 
 
 def get_indicator_params(indicator_id: int, user_id: int) -> Optional[List[Dict[str, Any]]]:
@@ -344,20 +366,21 @@ def get_indicator_params(indicator_id: int, user_id: int) -> Optional[List[Dict[
     try:
         with get_db_connection() as db:
             cursor = db.cursor()
+            scope_sql, scope_args = _authoring_visibility(int(user_id))
             cursor.execute(
-                """
+                f"""
                 SELECT code
                 FROM qd_indicator_codes
-                WHERE id = %s
+                WHERE id = ?
                   AND (
-                    user_id = %s
+                    {scope_sql}
                     OR (
                       publish_to_community = 1
                       AND (review_status = 'approved' OR review_status IS NULL)
                     )
                   )
                 """,
-                (int(indicator_id), int(user_id)),
+                (int(indicator_id), *scope_args),
             )
             row = cursor.fetchone()
             cursor.close()

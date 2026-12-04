@@ -13,6 +13,8 @@ from typing import Any, Iterable, Optional
 from app.services.market.watchlist import VALID_MARKETS, normalize_symbol
 from app.services.market_context import MarketContext
 from app.services.symbol_name import normalize_crypto_symbol
+from app.tenancy.context import require_tenant
+from app.tenancy.scoping import scoped_params, tenant_predicate
 from app.utils.db import get_db_connection
 
 
@@ -142,18 +144,32 @@ def member_content_hash(members: Iterable[dict]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _tenant_scope() -> tuple[int, tuple[int, int]]:
+    """Return the active tenant id and the shared-or-legacy scoped params.
+
+    Raises :class:`MissingTenantContext` when the caller has no active tenant.
+    Universe reads are tenant-scoped only in the *personal* sense for legacy
+    rows; a team tenant shares every attributed universe with all members.
+    """
+    context = require_tenant()
+    return int(context.tenant_id), scoped_params()
+
+
 class UniverseService:
     """CRUD, point-in-time resolution, and immutable snapshot operations."""
 
     def list_universes(self, user_id: int) -> list[dict]:
+        tenant_id, scope_params = _tenant_scope()
+        watch_predicate = tenant_predicate()
+        universe_predicate = tenant_predicate()
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                """
+                f"""
                 SELECT u.*,
                        (SELECT MIN(m.valid_from) FROM qd_universe_members m WHERE m.universe_id = u.id) AS history_from,
                        CASE WHEN u.universe_type = 'watchlist' THEN
-                         (SELECT COUNT(*) FROM qd_watchlist w WHERE w.user_id = ?)
+                         (SELECT COUNT(*) FROM qd_watchlist w WHERE {watch_predicate})
                        ELSE
                          (SELECT COUNT(*) FROM qd_universe_members m
                           WHERE m.universe_id = u.id
@@ -163,11 +179,11 @@ class UniverseService:
                 FROM qd_universes u
                 WHERE (
                     (u.is_system = TRUE AND u.status NOT IN ('hidden', 'deprecated'))
-                    OR (u.user_id = ? AND u.status <> 'deprecated')
+                    OR ({universe_predicate} AND u.status <> 'deprecated')
                 )
                 ORDER BY u.is_system DESC, u.id ASC
                 """,
-                (int(user_id), int(user_id)),
+                (*scope_params, *scope_params),
             )
             rows = cur.fetchall() or []
             cur.close()
@@ -201,11 +217,15 @@ class UniverseService:
             cur.execute(
                 """
                 INSERT INTO qd_universes
-                  (user_id, code, name, market, universe_type, source, is_system, status, metadata_json)
-                VALUES (?, ?, ?, ?, 'manual', 'manual', FALSE, 'active', ?)
+                  (user_id, tenant_id, code, name, market, universe_type, source, is_system,
+                   status, metadata_json)
+                VALUES (?, ?, ?, ?, ?, 'manual', 'manual', FALSE, 'active', ?)
                 RETURNING id
                 """,
-                (int(user_id), code, name, market, json.dumps(metadata, ensure_ascii=False)),
+                (
+                    int(user_id), _tenant_scope()[0], code, name, market,
+                    json.dumps(metadata, ensure_ascii=False),
+                ),
             )
             created = cur.fetchone() or {}
             universe_id = int(created.get("id") or 0)
@@ -512,17 +532,17 @@ class UniverseService:
             cur = db.cursor()
             if universe.get("universe_type") == "watchlist":
                 cur.execute(
-                    """
+                    f"""
                     SELECT a.id AS asset_id, a.market, a.symbol, a.name,
                            a.product_type, a.underlying_market, a.underlying_symbol,
                            '' AS exchange_id, '' AS market_type,
                            '' AS instrument_id, '' AS settle_currency
                     FROM qd_watchlist w
                     JOIN qd_market_assets a ON a.id = w.asset_id AND a.is_active = 1
-                    WHERE w.user_id = ?
+                    WHERE {tenant_predicate()}
                     ORDER BY a.market, a.symbol, a.product_type
                     """,
-                    (int(user_id),),
+                    scoped_params(),
                 )
             elif universe.get("source") == "symbol_master":
                 cur.close()
@@ -660,16 +680,16 @@ class UniverseService:
             cur.execute(
                 """
                 INSERT INTO qd_universe_snapshots
-                  (snapshot_id, universe_id, user_id, as_of_date, source_version,
+                  (snapshot_id, universe_id, user_id, tenant_id, as_of_date, source_version,
                    content_hash, member_count, members_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (universe_id, user_id, as_of_date, content_hash)
                 DO UPDATE SET source_version = excluded.source_version
                 RETURNING snapshot_id, created_at
                 """,
                 (
-                    snapshot_id, int(universe_id), int(user_id), as_of_date,
-                    source_version, content_hash, len(members),
+                    snapshot_id, int(universe_id), int(user_id), _tenant_scope()[0],
+                    as_of_date, source_version, content_hash, len(members),
                     json.dumps(members, ensure_ascii=False),
                 ),
             )
@@ -689,16 +709,25 @@ class UniverseService:
 
     @staticmethod
     def _get_visible_universe(db, user_id: int, universe_id: int, *, require_owner: bool = False) -> dict:
+        """Fetch a universe the active tenant may see.
+
+        ``require_owner`` restricts writes to tenant-owned (non-system)
+        universes; any active member of the owning tenant passes, which is the
+        intended behaviour for a shared team universe. Legacy unattributed rows
+        remain writable only by their original ``user_id``.
+        """
+        require_tenant()
+        scope_params = scoped_params()
         cur = db.cursor()
         if require_owner:
             cur.execute(
-                "SELECT * FROM qd_universes WHERE id = ? AND user_id = ? AND is_system = FALSE",
-                (int(universe_id), int(user_id)),
+                f"SELECT * FROM qd_universes WHERE id = ? AND {tenant_predicate()} AND is_system = FALSE",
+                (int(universe_id), *scope_params),
             )
         else:
             cur.execute(
-                "SELECT * FROM qd_universes WHERE id = ? AND (is_system = TRUE OR user_id = ?)",
-                (int(universe_id), int(user_id)),
+                f"SELECT * FROM qd_universes WHERE id = ? AND (is_system = TRUE OR {tenant_predicate()})",
+                (int(universe_id), *scope_params),
             )
         row = cur.fetchone()
         cur.close()
@@ -779,6 +808,7 @@ def _serialize_universe(row: dict) -> dict:
     return {
         "id": int(row.get("id") or 0),
         "user_id": int(row.get("user_id")) if row.get("user_id") is not None else None,
+        "tenant_id": int(row.get("tenant_id")) if row.get("tenant_id") is not None else None,
         "code": str(row.get("code") or ""),
         "name": str(row.get("name") or ""),
         "name_i18n_key": str(row.get("name_i18n_key") or ""),

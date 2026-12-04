@@ -31,11 +31,28 @@ from app.utils.agent_auth import (
     with_idempotency,
 )
 from app.utils.agent_jobs import _job_receipt, submit_job
+from app.tenancy.context import ensure_context
+from app.tenancy.errors import TenantError
 
 from . import agent_v1_bp
 from ._helpers import clip_int, envelope, error, get_json_or_400
 
 _universes = UniverseService()
+
+
+def _tenant_error(exc: TenantError):
+    """Map a fail-closed tenant signal onto the agent error envelope."""
+    return error(exc.status_code, exc.code, http=exc.status_code)
+
+
+def _bind_tenant() -> None:
+    """Resolve the token owner's active tenant for tenant-scoped services.
+
+    The Agent Gateway has no tenant-selection header; an agent acts inside the
+    owner's personal tenant. A missing membership makes the following service
+    call fail closed with ``tenant.context_required``.
+    """
+    ensure_context(current_user_id())
 _factor_benchmark = StrategyV2BacktestService(universe_service=_universes)
 
 
@@ -73,16 +90,23 @@ def _run_factor_benchmark(payload: dict, on_progress=None):
 @agent_v1_bp.route("/research/universes", methods=["GET"])
 @agent_required(SCOPE_R)
 def list_research_universes():
-    return envelope(_universes.list_universes(current_user_id()))
+    try:
+        _bind_tenant()
+        return envelope(_universes.list_universes(current_user_id()))
+    except TenantError as exc:
+        return _tenant_error(exc)
 
 
 @agent_v1_bp.route("/research/universes/<int:universe_id>", methods=["GET"])
 @agent_required(SCOPE_R)
 def get_research_universe(universe_id: int):
     try:
+        _bind_tenant()
         item = _universes.get_universe(current_user_id(), universe_id)
     except UniverseError as exc:
         return error(exc.status_code, exc.code, http=exc.status_code)
+    except TenantError as exc:
+        return _tenant_error(exc)
     return envelope(item)
 
 
@@ -193,12 +217,17 @@ def create_factor_benchmark():
 @agent_v1_bp.route("/research/watchlist", methods=["GET"])
 @agent_required(SCOPE_R)
 def get_research_watchlist():
-    rows = list_watchlist(current_user_id())
+    try:
+        _bind_tenant()
+        rows = list_watchlist(current_user_id())
+    except TenantError as exc:
+        return _tenant_error(exc)
     limit = clip_int(request.args.get("limit"), default=100, lo=1, hi=500)
     cursor = clip_int(request.args.get("cursor"), default=0, lo=0, hi=1_000_000)
     items = rows[cursor:cursor + limit]
     next_cursor = cursor + len(items) if cursor + len(items) < len(rows) else None
     return envelope({"items": items, "next_cursor": next_cursor, "total": len(rows)})
+
 
 
 @agent_v1_bp.route("/research/assets", methods=["GET"])
@@ -219,10 +248,14 @@ def add_research_watchlist():
     if err:
         return err
     asset_id = int(body.get("asset_id") or body.get("assetId") or 0)
-    ok, message = add_watchlist_item(
-        current_user_id(),
-        asset_id=asset_id,
-    )
+    try:
+        _bind_tenant()
+        ok, message = add_watchlist_item(
+            current_user_id(),
+            asset_id=asset_id,
+        )
+    except TenantError as exc:
+        return _tenant_error(exc)
     if not ok:
         return error(400, message)
     return envelope({"asset_id": asset_id}, message="added")
@@ -237,5 +270,9 @@ def delete_research_watchlist():
     asset_id = int(body.get("asset_id") or body.get("assetId") or 0)
     if asset_id <= 0:
         return error(400, "market.assetIdRequired")
-    remove_watchlist_item(current_user_id(), asset_id=asset_id)
+    try:
+        _bind_tenant()
+        remove_watchlist_item(current_user_id(), asset_id=asset_id)
+    except TenantError as exc:
+        return _tenant_error(exc)
     return envelope({"asset_id": asset_id}, message="removed")

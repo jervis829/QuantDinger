@@ -441,6 +441,50 @@ def _apply_init_sql(logger, *, strict: bool = False):
                 conn, logger, name="instrument-board-lots-20261126",
                 path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261126_instrument_board_lots.sql",
             )
+            # Tenancy rollout. Order matters: organizations and memberships
+            # first, then per-domain attribution which reads personal tenants.
+            _apply_migration_component(
+                conn, logger, name="tenant-organizations-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_organizations.sql",
+                baseline_table="qd_tenants",
+                baseline_column="tenant_type",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-resource-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_resource_scoping.sql",
+                baseline_table="qd_watchlist",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-authoring-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_authoring_scoping.sql",
+                baseline_table="qd_indicator_codes",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-strategy-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_strategy_scoping.sql",
+                baseline_table="qd_strategies_trading",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-research-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_research_scoping.sql",
+                baseline_table="qd_backtest_runs",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-portfolio-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_portfolio_scoping.sql",
+                baseline_table="qd_manual_positions",
+                baseline_column="tenant_id",
+            )
+            _apply_migration_component(
+                conn, logger, name="tenant-private-scoping-20261130",
+                path=Path(__file__).resolve().parent.parent.parent / "migrations" / "20261130_tenant_private_scoping.sql",
+                baseline_table="qd_exchange_credentials",
+                baseline_column="tenant_id",
+            )
             _apply_migration_component(
                 conn,
                 logger,

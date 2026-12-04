@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.tenancy.scoping import ownership_scope
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.utils.structured_redaction import (
@@ -18,6 +19,27 @@ from app.utils.structured_redaction import (
 
 
 logger = get_logger(__name__)
+
+
+def strategy_scope(strategy_id: int, user_id: int | None = None) -> tuple[str, tuple]:
+    """Ownership predicate for one strategy row.
+
+    Requests run with a tenant context, so a strategy shared with the team is
+    addressable by any member. The runtime has no request context and passes
+    the owner it already resolved; it then gets the pre-tenancy owner rule,
+    which is never wider. ``user_id=None`` keeps the internal "row id only"
+    form used after a caller has already proven access.
+    """
+    if user_id is None and _has_no_context():
+        return "id = ?", (int(strategy_id),)
+    clause = ownership_scope(user_id)
+    return f"id = ? AND {clause.sql}", (int(strategy_id), *clause.params)
+
+
+def _has_no_context() -> bool:
+    from app.tenancy.context import current_tenant_id
+
+    return current_tenant_id() is None
 _service: Optional["StrategyService"] = None
 MIN_STRATEGY_INVESTMENT_AMOUNT = 10.0
 MAX_STRATEGY_INVESTMENT_AMOUNT = 1_000_000.0
@@ -114,11 +136,7 @@ class StrategyService:
             raise ValueError("strategyV2.invalidStatus")
         with get_db_connection() as db:
             cur = db.cursor()
-            where = "id = ?"
-            lookup_values: list[Any] = [int(strategy_id)]
-            if user_id is not None:
-                where += " AND user_id = ?"
-                lookup_values.append(int(user_id))
+            where, lookup_values = strategy_scope(strategy_id, user_id)
             if status == "stopped":
                 cur.execute(
                     f"UPDATE qd_strategies_trading SET status=?, updated_at=NOW() WHERE {where}",
@@ -213,11 +231,7 @@ class StrategyService:
         """Advance the desired runtime generation without changing business state."""
         with get_db_connection() as db:
             cur = db.cursor()
-            where = "id = ?"
-            values: list[Any] = [int(strategy_id)]
-            if user_id is not None:
-                where += " AND user_id = ?"
-                values.append(int(user_id))
+            where, values = strategy_scope(strategy_id, user_id)
             cur.execute(
                 f"SELECT status FROM qd_strategies_trading WHERE {where} FOR UPDATE",
                 tuple(values),
@@ -242,15 +256,12 @@ class StrategyService:
         return changed > 0
 
     def list_strategies(self, user_id: int = 1) -> List[Dict[str, Any]]:
-        return self._query("user_id = ?", (int(user_id),))
+        clause = ownership_scope(user_id)
+        return self._query(clause.sql, clause.params)
 
     def get_strategy(self, strategy_id: int, user_id: int | None = None) -> Optional[Dict[str, Any]]:
-        where = "id = ?"
-        values: list[Any] = [int(strategy_id)]
-        if user_id is not None:
-            where += " AND user_id = ?"
-            values.append(int(user_id))
-        rows = self._query(where, tuple(values))
+        where, values = strategy_scope(strategy_id, user_id)
+        rows = self._query(where, values)
         return rows[0] if rows else None
 
     def create_strategy(self, payload: Dict[str, Any]) -> int:
@@ -318,9 +329,10 @@ class StrategyService:
         config = _strip_legacy_risk_pct_basis(config)
         with get_db_connection() as db:
             cur = db.cursor()
+            clause = ownership_scope(int(existing["user_id"]))
             cur.execute(
-                "UPDATE qd_strategies_trading SET trading_config = ?, updated_at = NOW() WHERE id = ? AND user_id = ?",
-                (json.dumps(config, ensure_ascii=False), int(strategy_id), int(existing["user_id"])),
+                f"UPDATE qd_strategies_trading SET trading_config = ?, updated_at = NOW() WHERE id = ? AND {clause.sql}",
+                (json.dumps(config, ensure_ascii=False), int(strategy_id), *clause.params),
             )
             changed = int(cur.rowcount or 0)
             db.commit()
@@ -328,11 +340,7 @@ class StrategyService:
         return changed > 0
 
     def delete_strategy(self, strategy_id: int, user_id: int | None = None) -> bool:
-        where = "id = ?"
-        values: list[Any] = [int(strategy_id)]
-        if user_id is not None:
-            where += " AND user_id = ?"
-            values.append(int(user_id))
+        where, values = strategy_scope(strategy_id, user_id)
         with get_db_connection() as db:
             cur = db.cursor()
             try:

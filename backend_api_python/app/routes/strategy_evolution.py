@@ -9,6 +9,7 @@ from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.services.backtest_limits import BacktestRangeLimitError
 from app.services.strategy_evolution import StrategyEvolutionService
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils import agent_jobs
 from app.utils.logger import get_logger
@@ -61,6 +62,7 @@ def get_strategy_evolution_service() -> StrategyEvolutionService:
 
 @strategy_evolution_blp.route("/parameter-space", methods=["GET"])
 @login_required
+@tenant_required()
 def get_strategy_evolution_parameter_space():
     try:
         source_id = int(request.args.get("sourceId") or 0)
@@ -77,6 +79,7 @@ def get_strategy_evolution_parameter_space():
 
 @strategy_evolution_blp.route("/estimate", methods=["POST"])
 @login_required
+@tenant_required()
 def estimate_strategy_evolution():
     try:
         payload = request.get_json(silent=True) or {}
@@ -87,6 +90,7 @@ def estimate_strategy_evolution():
 
 @strategy_evolution_blp.route("/preflight", methods=["POST"])
 @login_required
+@tenant_required()
 def preflight_strategy_evolution():
     try:
         payload = request.get_json(silent=True) or {}
@@ -106,6 +110,7 @@ def preflight_strategy_evolution():
 
 @strategy_evolution_blp.route("/run", methods=["POST"])
 @login_required
+@tenant_required()
 def run_strategy_evolution():
     try:
         payload = request.get_json(silent=True) or {}

@@ -4,6 +4,7 @@ from flask import g, jsonify, request
 from app.routes.strategy_blueprint import strategy_blp
 from app.routes.strategy_services import get_strategy_service
 from app.services.pending_orders.error_classification import classify_strategy_exchange_log
+from app.tenancy.decorators import tenant_required
 from app.utils.auth import login_required
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
@@ -30,6 +31,7 @@ def normalize_strategy_log_level(level: str, message: str) -> str:
 
 @strategy_blp.route('/strategies/logs', methods=['GET'])
 @login_required
+@tenant_required()
 def get_strategy_logs():
     """Get strategy running logs."""
     try:

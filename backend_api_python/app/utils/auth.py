@@ -323,7 +323,24 @@ def login_required(f):
         g.user = payload.get('_verified_username')
         g.user_id = payload.get('user_id')
         g.user_role = verified_role
-        
+
+        # Resolve the active organization for this request. Resolution is
+        # advisory here: a missing personal tenant must not break login, and a
+        # tenant-scoped route fails closed later through @tenant_required.
+        # A selection that was explicitly requested but not authorized still
+        # fails the request, because silently falling back to another tenant
+        # when the client asked for a specific one would be a data-leak vector.
+        try:
+            from app.tenancy.context import ensure_context
+            from app.tenancy.errors import TenantError
+
+            ensure_context(int(g.user_id))
+        except TenantError as exc:
+            logger.warning("tenant selection rejected for user %s: %s", g.user_id, exc.code)
+            return jsonify({'code': 403, 'msg': exc.code, 'data': None}), exc.status_code
+        except Exception as exc:
+            logger.warning("tenant context resolution skipped: %s", type(exc).__name__)
+
         return f(*args, **kwargs)
         
     return decorated

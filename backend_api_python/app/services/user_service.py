@@ -37,20 +37,28 @@ _DEFAULT_WATCHLIST = [
 
 
 def _seed_default_watchlist(db, user_id: int):
-    """Insert a starter watchlist for brand-new users (FTUE)."""
+    """Insert a starter watchlist for brand-new users (FTUE).
+
+    Rows are written into the user's personal tenant. Watchlist reads are
+    tenant-scoped, so a seeded row without ``tenant_id`` would be invisible to
+    the very user it was created for.
+    """
+    from app.services.tenant_service import ensure_personal_tenant
+
+    personal_tenant_id = ensure_personal_tenant(int(user_id))
     cur = db.cursor()
     for market, symbol, _name in _DEFAULT_WATCHLIST:
         cur.execute(
             """
-            INSERT INTO qd_watchlist (user_id, asset_id, created_at, updated_at)
-            SELECT ?, a.id, NOW(), NOW()
+            INSERT INTO qd_watchlist (user_id, tenant_id, asset_id, created_at, updated_at)
+            SELECT ?, ?, a.id, NOW(), NOW()
             FROM qd_market_assets a
             WHERE a.market = ? AND UPPER(a.symbol) = UPPER(?) AND a.is_active = 1
             ORDER BY CASE WHEN a.product_type = 'crypto' THEN 0 ELSE 1 END, a.id
             LIMIT 1
-            ON CONFLICT (user_id, asset_id) DO NOTHING
+            ON CONFLICT (tenant_id, asset_id) WHERE tenant_id IS NOT NULL DO NOTHING
             """,
-            (user_id, market, symbol),
+            (user_id, personal_tenant_id, market, symbol),
         )
     db.commit()
     cur.close()
@@ -857,6 +865,15 @@ class UserService:
                         seed_builtin_indicators_for_new_user(db, user_id)
                     except Exception as ind_err:
                         logger.warning(f"Builtin indicators seed failed for user {user_id}: {ind_err}")
+                    # Provision the personal tenant so tenant-scoped writes have
+                    # an owner from the first request. Best effort: the service
+                    # also creates it lazily on first use.
+                    try:
+                        from app.services.tenant_service import ensure_personal_tenant
+
+                        ensure_personal_tenant(int(user_id), display_name=nickname)
+                    except Exception as tenant_err:
+                        logger.warning(f"Personal tenant provisioning failed for user {user_id}: {tenant_err}")
 
                 return user_id
         except Exception as e:
