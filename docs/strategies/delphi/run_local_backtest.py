@@ -333,13 +333,27 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
     if provided_start is None and frame is not None and len(frame):
         provided_start = frame.index[0]
 
+    # Coverage means "the exchange has already been asked for this window".
+    # Judging it by the bars that came back is wrong for two reasons: a symbol
+    # listed later (SOL in 2020) can never satisfy a 2019 start, so every run
+    # would re-download; and a range the exchange has no data for is a fact, not
+    # a gap to be filled on each invocation.
+    requested_start = meta.get("requested_start")
+    requested_end = meta.get("requested_end")
     covered = (
         frame is not None
         and len(frame) > 1
-        and provided_start is not None
-        and provided_start <= want_start
-        and frame.index[-1] >= want_end - pd.Timedelta(days=1)
+        and requested_start is not None
+        and requested_end is not None
+        and pd.Timestamp(requested_start) <= want_start
+        and pd.Timestamp(requested_end) >= want_end - pd.Timedelta(days=1)
     )
+    if not covered and frame is not None and provided_start is not None and len(frame) > 1:
+        # No sidecar (a hand-placed CSV, say): fall back to the bars themselves.
+        covered = (
+            provided_start <= want_start
+            and frame.index[-1] >= want_end - pd.Timedelta(days=1)
+        )
 
     if not covered:
         if not fetch:
@@ -353,15 +367,29 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
                 f"[data  ] {base}: cache covers {frame.index[0]} .. {frame.index[-1]}, "
                 f"requested {start} .. {end}; using what is there (pass --fetch to download)"
             )
+            if frame.index[-1] < want_start or frame.index[0] > want_end:
+                raise SystemExit(
+                    f"{base}: the cache does not overlap {start} .. {end} at all.\n"
+                    f"Add --fetch to download it:\n"
+                    f"  ... --fetch --start {start} --end {end}"
+                )
         else:
             cache_start = frame.index[0] if frame is not None and len(frame) else None
             cache_end = frame.index[-1] if frame is not None and len(frame) else None
             fetch_start = min(want_start, cache_start) if cache_start is not None else want_start
             fetch_end = max(want_end, cache_end) if cache_end is not None else want_end
-            frame = _download(
+            fetched = _download(
                 base, fetch_start.strftime("%Y-%m-%d"), fetch_end.strftime("%Y-%m-%d"), exchange
             )
-            frame = _parse_frame(frame, pd)
+            fetched = _parse_frame(fetched, pd)
+            if cache_start is not None:
+                # Union, not replace: a partial download of an older range must
+                # not throw away the newer bars already on disk.
+                frame = pd.concat([frame, fetched])
+                frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+                print(f"[data  ] {base}: merged download with cache -> {len(frame)} bars")
+            else:
+                frame = fetched
             data_dir.mkdir(parents=True, exist_ok=True)
             # Write milliseconds, the format the cache is documented to hold: a
             # datetime column read back as int64 would silently be re-read as
@@ -372,8 +400,12 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
             out.to_csv(path, index=False)
             meta_file.write_text(
                 json.dumps({
-                    "requested_start": fetch_start.strftime("%Y-%m-%d"),
-                    "requested_end": fetch_end.strftime("%Y-%m-%d"),
+                    "requested_start": min(
+                        fetch_start, pd.Timestamp(meta["requested_start"])
+                    ).strftime("%Y-%m-%d") if meta.get("requested_start") else fetch_start.strftime("%Y-%m-%d"),
+                    "requested_end": max(
+                        fetch_end, pd.Timestamp(meta["requested_end"])
+                    ).strftime("%Y-%m-%d") if meta.get("requested_end") else fetch_end.strftime("%Y-%m-%d"),
                     "provided_start": frame.index[0].isoformat(),
                     "provided_end": frame.index[-1].isoformat(),
                 }, indent=2),
@@ -420,6 +452,16 @@ def _fetch_binance_stdlib(base: str, start_ms: int, end_ms: int) -> list[list]:
     Fallback for when the repo's data client cannot be imported. USDT-M futures
     first (that is what ``@swap`` means), spot second for symbols with no
     perpetual. No key, no dependency beyond urllib.
+
+    A seven-year history is ~65 pages, and public REST drops connections in the
+    middle of long runs. Three things therefore matter more than speed:
+
+    * each page is retried with backoff before giving up;
+    * rows already downloaded are kept -- the first version cleared them on any
+      error and started the whole range again on the next endpoint, so a single
+      SSL EOF at page 20 discarded 20 000 good bars;
+    * a run that ends early returns what it has, and the caller merges it into
+      the cache, so the next run resumes from a higher cursor instead of zero.
     """
     import json as _json
     import urllib.error
@@ -436,17 +478,26 @@ def _fetch_binance_stdlib(base: str, start_ms: int, end_ms: int) -> list[list]:
         cursor = start_ms
         while cursor < end_ms:
             query = f"{url}?symbol={symbol}&interval=1h&startTime={cursor}&endTime={end_ms}&limit=1000"
-            request = urllib.request.Request(query, headers={"User-Agent": "quantdinger-backtest/1.0"})
-            try:
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    batch = _json.loads(response.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                problem = f"{label}: HTTP {exc.code} {exc.reason}"
-                rows = []
-                break
-            except Exception as exc:
-                problem = f"{label}: {type(exc).__name__}: {exc}"
-                rows = []
+            batch = None
+            for attempt in range(3):
+                request = urllib.request.Request(
+                    query, headers={"User-Agent": "quantdinger-backtest/1.0"}
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        batch = _json.loads(response.read().decode("utf-8"))
+                    break
+                except urllib.error.HTTPError as exc:
+                    problem = f"{label}: HTTP {exc.code} {exc.reason}"
+                    if exc.code in (418, 429) or 500 <= exc.code < 600:
+                        time.sleep(2.0 * (attempt + 1))
+                        continue
+                    break
+                except Exception as exc:
+                    problem = f"{label}: {type(exc).__name__}: {exc}"
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+            if batch is None:
                 break
             if not batch:
                 problem = f"{label}: empty response for {symbol}"
@@ -459,10 +510,15 @@ def _fetch_binance_stdlib(base: str, start_ms: int, end_ms: int) -> list[list]:
             print(f"[fetch ] {base}: {len(rows)} bars ({label}) ...")
             time.sleep(0.15)
         if rows:
+            if cursor < end_ms:
+                print(
+                    f"[fetch ] {base}: stopped early at {len(rows)} bars ({problem}); "
+                    f"keeping them and resuming next run"
+                )
             return rows
     raise SystemExit(
         f"could not download {symbol} 1h candles: {problem}\n"
-        f"Check the network / the symbol, or drop a CSV at "
+        f"Nothing was kept, so the cache is unchanged. Retry, or drop a CSV at "
         f"{_frame_path(Path('data'), base)} (columns timestamp,open,high,low,close,volume)."
     )
 
