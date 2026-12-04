@@ -76,6 +76,11 @@ def build_variants() -> list[dict]:
                 "half the give-back, twice the whipsaw: the classic trend-following trade-off, "
                 "measured rather than asserted",
                 core_trail_atr_d=3.0),
+        variant("core_long_2x", "只做多 + 风险预算翻倍",
+                "the long-only book with twice the risk budget. Not a recommendation: it is how "
+                "the risk-return line is drawn, so the choice becomes a budget rather than a "
+                "guess -- and so the cost of that choice is on the page before it is made",
+                core_enable_short=0, core_target_vol=0.70, core_max_gross=2.00),
         variant("core_lever2", "vol 目标 70% / 上限 2x",
                 "the same signal with twice the risk budget. It exists to show the shape of "
                 "the risk-return line, not as a recommendation -- funding is not modelled here",
@@ -194,6 +199,12 @@ def main(argv=None) -> int:
         writer.writeheader()
         writer.writerows(rows)
 
+    print(
+        "[note  ] `trades` here counts position changes, including rebalances that\n"
+        "         keep the same side. The pooled t is therefore computed over a\n"
+        "         serially dependent sample and reads high; it is not the same\n"
+        "         statistic as the round-trip t in the v5 report."
+    )
     report = harness._render(rows, bases, pooled)
     md_path = out_dir / "delphi_core_summary.md"
     md_path.write_text(report, encoding="utf-8")

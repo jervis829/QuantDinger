@@ -96,6 +96,7 @@ def test_every_core_variant_changes_something_intended(runner):
         "core_no_trail": {"core_trail_atr_d"},
         "core_trail3": {"core_trail_atr_d"},
         "core_lever2": {"core_target_vol", "core_max_gross"},
+        "core_long_2x": {"core_enable_short", "core_target_vol", "core_max_gross"},
     }
 
     assert set(by_id) == set(expected)

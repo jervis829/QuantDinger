@@ -166,3 +166,32 @@ def test_every_variant_is_named_and_explained(runner):
     assert all(v["title"] and v["why"] for v in variants)
     # baseline must stay the untouched reference: every other row is read against it
     assert next(v for v in variants if v["id"] == "baseline")["params"] == runner.BASE
+
+
+def test_benchmark_carries_its_own_drawdown(runner):
+    """The benchmark needs a dd and a Calmar, not just a return.
+
+    A 0.3x book returning half of buy & hold looked worse than the benchmark in
+    every cell, because the table compared a return-with-drawdown against a
+    return with nothing next to it.
+    """
+    index = pd.date_range("2020-01-01", periods=400, freq="h")
+    frame = _ohlcv(index)
+    # 100 -> 200 -> 100: +100% peak, then a full round trip back down
+    frame["close"] = [
+        100.0 + 100.0 * (i / 200) if i <= 200 else 200.0 - 100.0 * ((i - 200) / 199)
+        for i in range(400)
+    ]
+    curve = [{"time": index[0].isoformat(), "value": 1.0},
+             {"time": index[-1].isoformat(), "value": 1.0}]
+
+    bench = runner._benchmark(frame, curve)
+
+    assert bench["return"] == pytest.approx(0.0, abs=1e-9)
+    assert bench["max_dd"] == pytest.approx(-0.5, abs=1e-6)
+    assert bench["calmar"] == 0.0  # a flat decade has no Calmar to speak of
+
+
+def test_benchmark_is_empty_without_a_curve(runner):
+    index = pd.date_range("2024-01-01", periods=10, freq="h")
+    assert runner._benchmark(_ohlcv(index), []) == {"return": 0.0, "max_dd": 0.0, "calmar": 0.0}

@@ -724,6 +724,57 @@ def _buy_and_hold(frame, curve) -> float:
     return float(frame["close"].iloc[-1] / frame["close"].iloc[follow] - 1.0) if len(frame) > 1 else 0.0
 
 
+def _benchmark(frame, curve) -> dict:
+    """Buy & hold over the same bars, with its own drawdown and Calmar.
+
+    The report already showed the benchmark's *return* next to every strategy
+    row, which let a 0.3x-exposure book that returns half as much look worse
+    than a 1x book that returns twice as much and loses 77% doing it. Return
+    without the benchmark's own drawdown is not a comparison, it is a number
+    sitting in the same table as another number.
+
+    Sliced to the equity curve's timestamps, exactly like ``_buy_and_hold``, so
+    the warm-up bars are excluded from both sides.
+    """
+    import pandas as pd
+
+    empty = {"return": 0.0, "max_dd": 0.0, "calmar": 0.0}
+    if frame is None or not len(curve):
+        return empty
+    window = frame
+    try:
+        first = curve[0].get("time")
+        last = curve[-1].get("time")
+        if first and last:
+            sliced = frame.loc[pd.Timestamp(first):pd.Timestamp(last)]
+            if len(sliced) > 1:
+                window = sliced
+    except Exception:
+        pass
+    if len(window) < 2:
+        return empty
+    closes = [float(value) for value in window["close"].tolist()]
+    if closes[0] <= 0:
+        return empty
+
+    peak = closes[0]
+    drawdown = 0.0
+    for value in closes:
+        peak = max(peak, value)
+        drawdown = min(drawdown, value / peak - 1.0)
+
+    total = closes[-1] / closes[0] - 1.0
+    try:
+        span = (window.index[-1] - window.index[0]).total_seconds() / 86400.0 / 365.25
+    except Exception:
+        span = 0.0
+    calmar = 0.0
+    if span > 0 and drawdown < 0 and total > -1.0:
+        annual = (1.0 + total) ** (1.0 / span) - 1.0
+        calmar = annual / abs(drawdown)
+    return {"return": total, "max_dd": drawdown, "calmar": calmar}
+
+
 def _metrics(result: dict, frame=None) -> dict:
     """Equity-curve metrics, computed here so the units are unambiguous.
 
@@ -761,7 +812,8 @@ def _metrics(result: dict, frame=None) -> dict:
     ]
     avg_exposure = sum(exposures) / len(exposures) if exposures else 0.0
     in_market = sum(1 for value in exposures if value > 1e-9) / len(exposures) if exposures else 0.0
-    buy_hold = _buy_and_hold(frame, curve)
+    bake = _benchmark(frame, curve)
+    buy_hold = bake["return"]
 
     # Trade anatomy: 13 trades at +75% and 13 trades at -20% look identical in
     # the return column, and differ completely in what you would do next.
@@ -782,6 +834,8 @@ def _metrics(result: dict, frame=None) -> dict:
     return {
         "return": total_return,
         "buy_hold": buy_hold,
+        "bh_dd": bake["max_dd"],
+        "bh_calmar": bake["calmar"],
         "excess": total_return - buy_hold,
         "exposure": avg_exposure,
         "in_market": in_market,
@@ -960,9 +1014,13 @@ def _render(rows: list[dict], symbols: list[str], pooled: dict[str, list[float]]
         "`ret/exp` divides return by average gross exposure, so a variant that is"
         " simply in the market more often does not look clever; it is shown as"
         " n/a below 0.25x average exposure, where the division is meaningless.",
+        "`b&h dd` and `b&h calmar` are the benchmark's own drawdown and Calmar over"
+        " the same bars. A return column next to another return column is not a"
+        " comparison; a Calmar column next to a Calmar column is.",
         "",
-        "| variant | symbol | ret | buy & hold | excess | avg exposure | time in mkt | ret/exp | trades |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| variant | symbol | ret | max dd | calmar | buy & hold | b&h dd | b&h calmar | excess |"
+        " avg exposure | time in mkt | ret/exp | trades |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         # Return per unit of exposure is only meaningful when there is exposure
@@ -970,8 +1028,10 @@ def _render(rows: list[dict], symbols: list[str], pooled: dict[str, list[float]]
         # says nothing except "divided by almost zero".
         ratio = f"{row['ret_per_exposure']:+.1%}" if row["exposure"] >= 0.25 else "n/a"
         lines.append(
-            "| `{}` | {} | {:.2%} | {:.2%} | {:+.2%} | {:.2f}x | {:.0%} | {} | {} |".format(
-                row["variant"], row["symbol"], row["return"], row["buy_hold"],
+            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2%} | {:.2%} | {:.2f} | {:+.2%} |"
+            " {:.2f}x | {:.0%} | {} | {} |".format(
+                row["variant"], row["symbol"], row["return"], row["max_dd"], row["calmar"],
+                row["buy_hold"], row.get("bh_dd", 0.0), row.get("bh_calmar", 0.0),
                 row["excess"], row["exposure"], row["in_market"], ratio,
                 int(row["closed_trades"]),
             )
