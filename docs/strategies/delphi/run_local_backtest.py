@@ -277,15 +277,38 @@ def _frame_path(data_dir: Path, base: str, frequency: str = "1h") -> Path:
     return data_dir / f"{base}{QUOTE}_{frequency}.csv"
 
 
+def _epoch_unit(raw_ns: int) -> str:
+    """Guess the unit of an epoch column from its magnitude.
+
+    Observed in the wild, all three from this project: milliseconds (written by
+    the fetcher), seconds (written by an earlier version of the writer that
+    divided a datetime64[s] by 1e6), and nanoseconds. Guessing beats assuming:
+    a unit mistake shifts every date and produces an *empty* window rather than
+    an error, which is the worst possible failure mode for a backtest.
+    """
+    magnitude = abs(int(raw_ns))
+    if magnitude < 10 ** 11:
+        return "s"
+    if magnitude < 10 ** 14:
+        return "ms"
+    if magnitude < 10 ** 17:
+        return "us"
+    return "ns"
+
+
 def _parse_frame(frame, pd):
     """CSV -> DatetimeIndex frame with the five OHLCV columns as floats."""
     if "timestamp" in frame.columns:
         stamps = frame["timestamp"]
-        if pd.api.types.is_datetime64_any_dtype(stamps) or stamps.dtype == object:
-            # ISO strings, or a file this runner itself wrote: parse as time.
-            index = pd.to_datetime(stamps)
+        if pd.api.types.is_numeric_dtype(stamps) and not pd.api.types.is_datetime64_any_dtype(stamps):
+            raw = stamps.astype("int64")
+            unit = _epoch_unit(int(raw.iloc[-1]) if len(raw) else 0)
+            index = pd.to_datetime(raw, unit=unit)
         else:
-            index = pd.to_datetime(stamps.astype("int64"), unit="ms")
+            # ISO strings (a hand-supplied CSV) or an already-parsed column.
+            # pandas 3 reads such a column as `str`, not `object`, so testing
+            # `dtype == object` sent it down the numeric branch and crashed.
+            index = pd.to_datetime(stamps)
     else:
         index = pd.to_datetime(frame.iloc[:, 0])
     frame = frame.set_index(index)
@@ -396,7 +419,11 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
             # microseconds, i.e. every date wrong by a factor of 1000.
             out = frame.reset_index()
             out.columns = ["timestamp", *list(out.columns[1:])]
-            out["timestamp"] = out["timestamp"].astype("int64") // 1_000_000
+            # Resolution-independent ms: pandas 3 may hold the index as
+            # datetime64[s] or [us], so `.astype("int64")` is seconds or
+            # microseconds depending on how the frame was built -- dividing by
+            # 1e6 then wrote seconds and every date came back 1000x early.
+            out["timestamp"] = out["timestamp"].astype("datetime64[ms]").astype("int64")
             out.to_csv(path, index=False)
             meta_file.write_text(
                 json.dumps({
@@ -636,6 +663,29 @@ def run_one(code: str, instrument: str, frame, params: dict, args):
     return runner.run()
 
 
+def _stdev(values: list[float]) -> float:
+    if len(values) < 2:
+        return 0.0
+    mean = sum(values) / len(values)
+    variance = sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+    return variance ** 0.5
+
+
+def _t_stat(values: list[float]) -> float:
+    """Mean trade profit over its standard error.
+
+    The column that says whether a 15-trade curve means anything. Below ~2 the
+    mean is inside the noise of its own dispersion, and the right response is
+    "collect more trades", not "tune a parameter".
+    """
+    if len(values) < 3:
+        return 0.0
+    deviation = _stdev(values)
+    if deviation <= 0:
+        return 0.0
+    return (sum(values) / len(values)) / (deviation / (len(values) ** 0.5))
+
+
 def _buy_and_hold(frame, curve) -> float:
     """Return of simply holding the asset over the window the engine traded.
 
@@ -725,6 +775,11 @@ def _metrics(result: dict, frame=None) -> dict:
         "in_market": in_market,
         "ret_per_exposure": (total_return / avg_exposure) if avg_exposure > 1e-9 else 0.0,
         "avg_trade": (sum(profits) / len(profits) / initial) if profits and initial else 0.0,
+        "std_trade": (_stdev(profits) / initial) if len(profits) > 1 and initial else 0.0,
+        "t_stat": _t_stat(profits),
+        # Raw per-trade returns, kept out of the CSV but used to pool symbols:
+        # a variant's real sample size is every trade it took everywhere.
+        "trade_returns": [(value / initial) for value in profits] if initial else [],
         "median_trade": (sorted(profits)[len(profits) // 2] / initial) if profits and initial else 0.0,
         "hold_hours": (sum(holds) / len(holds)) if holds else 0.0,
         "exits": ", ".join(f"{name}x{count}" for name, count in sorted(exits.items(), key=lambda kv: -kv[1])),
@@ -790,7 +845,39 @@ def _explain_diag(payload: str) -> str:
     return "\n".join(lines)
 
 
-def _render(rows: list[dict], symbols: list[str]) -> str:
+def _pooled_table(pooled: dict[str, list[float]]) -> list[str]:
+    """One row per variant with every symbol's trades pooled.
+
+    Per-symbol rows answer "does this work on BTC"; the pooled row answers the
+    only question that decides anything, "is the mean trade different from
+    zero", with the sample size the whole run actually produced.
+    """
+    lines = [
+        "",
+        "## Pooled across symbols",
+        "",
+        "| variant | trades | mean trade | std | t |",
+        "|---|---|---|---|---|",
+    ]
+    for variant, values in pooled.items():
+        if not values:
+            lines.append(f"| `{variant}` | 0 | - | - | - |")
+            continue
+        mean = sum(values) / len(values)
+        std = _stdev(values)
+        t = (mean / (std / (len(values) ** 0.5))) if std > 0 and len(values) > 2 else 0.0
+        lines.append(
+            f"| `{variant}` | {len(values)} | {mean:+.2%} | {std:.2%} | {t:.1f} |"
+        )
+    lines += [
+        "",
+        "|t| below 2 means the mean trade is inside the noise of its own spread.",
+        "The answer is more trades -- more symbols, more years -- not another knob.",
+    ]
+    return lines
+
+
+def _render(rows: list[dict], symbols: list[str], pooled: dict[str, list[float]] | None = None) -> str:
     def fmt(v):
         return f"{v:.3f}" if isinstance(v, float) else str(v)
 
@@ -824,17 +911,17 @@ def _render(rows: list[dict], symbols: list[str]) -> str:
         "",
         "## Full metrics",
         "",
-        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees | avg trade | median | hold (h) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| variant | symbol | return | max dd | sharpe | calmar | trades | fills | win rate | fees | avg trade | median | std | t | hold (h) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         lines.append(
             "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2f} | {} | {} | {:.1%} | {:.2f} | "
-            "{:+.2%} | {:+.2%} | {:.0f} |".format(
+            "{:+.2%} | {:+.2%} | {:.2%} | {:.1f} | {:.0f} |".format(
                 row["variant"], row["symbol"], row["return"], row["max_dd"], row["sharpe"],
                 row["calmar"], int(row["closed_trades"]), int(row["executions"]),
                 row["win_rate"], row["fees"], row["avg_trade"], row["median_trade"],
-                row["hold_hours"],
+                row["std_trade"], row["t_stat"], row["hold_hours"],
             )
         )
 
@@ -877,6 +964,9 @@ def _render(rows: list[dict], symbols: list[str]) -> str:
                 int(row["closed_trades"]),
             )
         )
+
+    if pooled:
+        lines += _pooled_table(pooled)
 
     lines += [
         "",
@@ -964,6 +1054,7 @@ def main(argv=None) -> int:
         print(f"[data  ] {base}: {len(frame)} bars {frame.index[0]} .. {frame.index[-1]}")
 
     rows = []
+    pooled: dict[str, list[float]] = {}
     for variant in variants:
         for base in bases:
             instrument = f"Crypto:{base}/{QUOTE}@swap"
@@ -971,6 +1062,7 @@ def main(argv=None) -> int:
             started = time.time()
             result = run_one(code, instrument, frames[base], variant["params"], args)
             metrics = _metrics(result, frames[base])
+            pooled.setdefault(variant["id"], []).extend(metrics.pop("trade_returns", []))
             rows.append({"variant": variant["id"], "symbol": base, **metrics})
             print(
                 f"[run   ] {variant['id']:<16} {base:<4} "
@@ -993,7 +1085,7 @@ def main(argv=None) -> int:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
-    report = _render(rows, bases)
+    report = _render(rows, bases, pooled)
     md_path = out_dir / "delphi_local_summary.md"
     md_path.write_text(report, encoding="utf-8")
     print(f"\nwrote {csv_path}\nwrote {md_path}\n")
