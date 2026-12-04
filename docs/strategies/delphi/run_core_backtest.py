@@ -1,0 +1,193 @@
+"""
+Local runner for Delphi VII (regime core)
+=========================================
+
+Same harness as ``run_local_backtest.py``, different strategy file, so the two
+reports are directly comparable: same engine, same fills, same commission and
+slippage, same tables. Nothing in the comparison depends on which script
+produced it.
+
+    python3 docs/strategies/delphi/run_core_backtest.py --symbols BTC
+    python3 docs/strategies/delphi/run_core_backtest.py \
+        --start 2019-01-01 --end 2026-07-01 --symbols BTC,ETH,SOL
+
+Everything not listed here is imported from ``run_local_backtest``: the data
+loader with its epoch-unit detection and coverage checks, the metric
+definitions, the beta table and the pooled t-statistic. Re-implementing any of
+those would make ``core`` and ``wider_stop`` numbers incomparable, which is the
+one thing this pair of scripts exists to avoid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import run_local_backtest as harness  # noqa: E402  (path set above)
+
+STRATEGY = HERE / "delphi_v7_core.py"
+QUOTE = "USDT"
+
+# The strategy's own defaults are the baseline: unlike the v5 ablation there is
+# nothing to "fix" here, so every variant is a deliberate departure from a
+# design that was chosen in advance, not from a shipped payload.
+BASE = {
+    "core_target_vol": 0.35,
+    "core_max_gross": 1.00,
+    "core_vol_floor": 0.15,
+    "core_vol_lookback_d": 20,
+    "core_slope_lookback_d": 4,
+    "core_trail_atr_d": 6.0,
+    "core_cooldown_bars": 72,
+    "core_rebalance_band": 0.12,
+    "core_enable_short": 1,
+    "core_min_day_bars": 18,
+    "trade_start": "2019-01-01",
+}
+
+
+def build_variants() -> list[dict]:
+    def variant(vid: str, title: str, why: str, **overrides) -> dict:
+        params = dict(BASE)
+        params.update(overrides)
+        return {"id": vid, "title": title, "why": why, "params": params}
+
+    return [
+        variant("core", "制度核心（默认）",
+                "the design this file was written for: exposure follows the daily regime, "
+                "sized to a 35% vol target, exited by regime flip or a 6 ATR daily trail"),
+        variant("core_long_only", "只做多",
+                "the same book with the mirrored down regime switched off: are the shorts "
+                "paying for themselves, or are they the cost of symmetry?",
+                core_enable_short=0),
+        variant("core_no_trail", "只靠制度翻转离场",
+                "trail distance set wider than any daily range the asset has: isolates how "
+                "much of the drawdown control came from the trail rather than the regime",
+                core_trail_atr_d=50.0),
+        variant("core_trail3", "更紧的 trail（3 ATR）",
+                "half the give-back, twice the whipsaw: the classic trend-following trade-off, "
+                "measured rather than asserted",
+                core_trail_atr_d=3.0),
+        variant("core_lever2", "vol 目标 70% / 上限 2x",
+                "the same signal with twice the risk budget. It exists to show the shape of "
+                "the risk-return line, not as a recommendation -- funding is not modelled here",
+                core_target_vol=0.70, core_max_gross=2.00),
+    ]
+
+
+def code_for(instrument: str) -> str:
+    source = STRATEGY.read_text(encoding="utf-8")
+    marker = 'INSTRUMENT = "Crypto:BTC/USDT@swap"'
+    if marker not in source:
+        raise SystemExit(f"{STRATEGY} no longer declares {marker}")
+    return source.replace(marker, f'INSTRUMENT = "{instrument}"')
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Delphi VII regime core, locally.")
+    parser.add_argument("--symbols", default="BTC,ETH,SOL")
+    parser.add_argument("--variants", default="core")
+    parser.add_argument("--list-variants", action="store_true")
+    parser.add_argument("--start", default="2019-01-01")
+    parser.add_argument("--end", default="2026-07-01")
+    parser.add_argument("--data-dir", default=str(HERE / "data"))
+    parser.add_argument("--out-dir", default=str(HERE / "out"))
+    parser.add_argument("--fetch", action="store_true")
+    parser.add_argument("--exchange", default="binance")
+    parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument("--confined", action="store_true")
+    parser.add_argument("--initial-capital", type=float, default=10000.0)
+    parser.add_argument("--commission", type=float, default=0.0005)
+    parser.add_argument("--slippage", type=float, default=0.0002)
+    parser.add_argument("--leverage", type=float, default=3.0)
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    variants = build_variants()
+
+    if args.list_variants:
+        for item in variants:
+            print(f"{item['id']:<16} {item['title']}")
+        return 0
+
+    known = {item["id"] for item in variants}
+    wanted = [name.strip() for name in args.variants.split(",") if name.strip()]
+    unknown = [name for name in wanted if name not in known]
+    if unknown:
+        raise SystemExit(
+            f"unknown variant(s): {unknown}\nknown: {sorted(known)}\n"
+            "run with --list-variants to see what each one changes"
+        )
+    chosen = [item for item in variants if item["id"] in wanted]
+    if args.diagnose:
+        for item in chosen:
+            item["params"]["diag"] = 1
+
+    bases = [name.strip().upper() for name in args.symbols.split(",") if name.strip()]
+    data_dir = Path(args.data_dir)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    harness.preflight()
+    harness._prepare_runtime(args.confined)
+
+    frames = {}
+    for base in bases:
+        frame = harness.load_frame(
+            data_dir, base, fetch=args.fetch, start=args.start, end=args.end,
+            exchange=args.exchange,
+        )
+        frames[base] = frame
+        print(f"[data  ] {base}: {len(frame)} bars {frame.index[0]} .. {frame.index[-1]}")
+
+    rows = []
+    pooled: dict[str, list[float]] = {}
+    for variant in chosen:
+        for base in bases:
+            instrument = f"Crypto:{base}/{QUOTE}@swap"
+            code = code_for(instrument)
+            started = time.time()
+            result = harness.run_one(code, instrument, frames[base], variant["params"], args)
+            metrics = harness._metrics(result, frames[base])
+            pooled.setdefault(variant["id"], []).extend(metrics.pop("trade_returns", []))
+            rows.append({"variant": variant["id"], "symbol": base, **metrics})
+            print(
+                f"[run   ] {variant['id']:<14} {base:<4} "
+                f"ret={metrics['return']:>8.2%} dd={metrics['max_dd']:>8.2%} "
+                f"trades={int(metrics['closed_trades']):>4} fills={int(metrics['executions']):>4} "
+                f"exp={metrics['exposure']:>5.2f}x in={metrics['in_market']:>4.0%} "
+                f"({time.time() - started:.1f}s)"
+            )
+            diag_lines = [
+                line.split("[diag]", 1)[1]
+                for line in (result.get("logs") or [])
+                if isinstance(line, str) and "[diag]" in line
+            ]
+            if diag_lines:
+                print(harness._explain_diag(diag_lines[-1]))
+
+    csv_path = out_dir / "delphi_core_results.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    report = harness._render(rows, bases, pooled)
+    md_path = out_dir / "delphi_core_summary.md"
+    md_path.write_text(report, encoding="utf-8")
+    print(f"\nwrote {csv_path}\nwrote {md_path}\n")
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
