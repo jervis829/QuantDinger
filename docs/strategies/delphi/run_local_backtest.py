@@ -174,6 +174,12 @@ def build_variants() -> list[dict]:
         variant("arm_96", "分型确认窗口36H→96H",
                 "buying time for the right-side confirmation instead of loosening a rule",
                 fractal_arm_bars=96),
+        variant("random_wide_stop", "随机入场 + 同样的宽止损带",
+                "controls the exit as well as the entry: random_sparse sizes its stop from the "
+                "default band, so part of wider_stop's advantage could be the stop geometry "
+                "rather than the entry. This one uses the wide band for both.",
+                entry_mode="random", random_entry_prob=0.002,
+                sr_min_stop_atr=2.5, sr_max_stop_atr=9.0),
         variant("random_sparse", "随机入场对照（频率接近真实引擎）",
                 "the same null at a fifth of the frequency: is the S/R entry better than random at a "
                 "comparable trade count, or did the dense control only win by being in the market more?",
