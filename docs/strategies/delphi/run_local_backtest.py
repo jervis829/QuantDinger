@@ -174,6 +174,10 @@ def build_variants() -> list[dict]:
         variant("arm_96", "分型确认窗口36H→96H",
                 "buying time for the right-side confirmation instead of loosening a rule",
                 fractal_arm_bars=96),
+        variant("random_sparse", "随机入场对照（频率接近真实引擎）",
+                "the same null at a fifth of the frequency: is the S/R entry better than random at a "
+                "comparable trade count, or did the dense control only win by being in the market more?",
+                entry_mode="random", random_entry_prob=0.002),
         variant("v6_voltarget", "v6 波动率目标 + 组合热预算",
                 "corridor replaced by target_vol / realised_vol", sizing_model="vol_target"),
         variant("v6_heat_3", "v6 热预算收紧至3%",
@@ -273,28 +277,13 @@ def _frame_path(data_dir: Path, base: str, frequency: str = "1h") -> Path:
     return data_dir / f"{base}{QUOTE}_{frequency}.csv"
 
 
-def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, exchange: str):
-    import pandas as pd
-
-    path = _frame_path(data_dir, base)
-    if path.exists():
-        frame = pd.read_csv(path)
-    elif fetch:
-        frame = _download(base, start, end, exchange)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        frame.to_csv(path, index=False)
-        print(f"[data  ] {base}: {len(frame)} bars -> {path}")
-    else:
-        raise SystemExit(
-            f"missing {path}\n"
-            f"run once with --fetch, or drop a CSV with columns "
-            f"timestamp,open,high,low,close,volume there."
-        )
-
+def _parse_frame(frame, pd):
+    """CSV -> DatetimeIndex frame with the five OHLCV columns as floats."""
     if "timestamp" in frame.columns:
         stamps = frame["timestamp"]
-        if stamps.dtype == object:
-            index = pd.to_datetime(stamps, utc=False)
+        if pd.api.types.is_datetime64_any_dtype(stamps) or stamps.dtype == object:
+            # ISO strings, or a file this runner itself wrote: parse as time.
+            index = pd.to_datetime(stamps)
         else:
             index = pd.to_datetime(stamps.astype("int64"), unit="ms")
     else:
@@ -304,6 +293,72 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
     if getattr(frame.index, "tz", None) is not None:
         frame.index = frame.index.tz_convert(None)
     return frame.sort_index()
+
+
+def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, exchange: str):
+    """Load one symbol's 1H candles, sliced to the requested window.
+
+    The cache holds one file per symbol, and ``--start/--end`` used to affect
+    *fetching only*: asking for a different window silently re-ran the same
+    cached bars, which would turn a sample-out check into a rerun of the sample.
+    The window is now applied to the frame, and a fetch is triggered when the
+    cached file does not cover it.
+    """
+    import pandas as pd
+
+    path = _frame_path(data_dir, base)
+    want_start = pd.Timestamp(start)
+    want_end = pd.Timestamp(end) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+
+    frame = None
+    if path.exists():
+        frame = _parse_frame(pd.read_csv(path), pd)
+
+    covered = (
+        frame is not None
+        and len(frame) > 1
+        and frame.index[0] <= want_start
+        and frame.index[-1] >= want_end - pd.Timedelta(days=1)
+    )
+
+    if not covered:
+        if not fetch:
+            if frame is None:
+                raise SystemExit(
+                    f"missing {path}\n"
+                    f"run once with --fetch, or drop a CSV with columns "
+                    f"timestamp,open,high,low,close,volume there."
+                )
+            print(
+                f"[data  ] {base}: cache covers {frame.index[0]} .. {frame.index[-1]}, "
+                f"requested {start} .. {end}; using what is there (pass --fetch to download)"
+            )
+        else:
+            cache_start = frame.index[0] if frame is not None and len(frame) else None
+            cache_end = frame.index[-1] if frame is not None and len(frame) else None
+            fetch_start = min(want_start, cache_start) if cache_start is not None else want_start
+            fetch_end = max(want_end, cache_end) if cache_end is not None else want_end
+            frame = _download(
+                base, fetch_start.strftime("%Y-%m-%d"), fetch_end.strftime("%Y-%m-%d"), exchange
+            )
+            frame = _parse_frame(frame, pd)
+            data_dir.mkdir(parents=True, exist_ok=True)
+            # Write milliseconds, the format the cache is documented to hold: a
+            # datetime column read back as int64 would silently be re-read as
+            # microseconds, i.e. every date wrong by a factor of 1000.
+            out = frame.reset_index()
+            out.columns = ["timestamp", *list(out.columns[1:])]
+            out["timestamp"] = out["timestamp"].astype("int64") // 1_000_000
+            out.to_csv(path, index=False)
+            print(f"[data  ] {base}: {len(frame)} bars -> {path}")
+
+    window = frame.loc[want_start:want_end]
+    if len(window) < 2:
+        raise SystemExit(
+            f"{base}: only {len(window)} bars between {start} and {end}; "
+            f"the strategy needs ~1400 bars of warm-up before it trades"
+        )
+    return window
 
 
 def _fetch_native(base: str, start_ms: int, end_ms: int, exchange: str) -> list[list]:
@@ -496,7 +551,33 @@ def run_one(code: str, instrument: str, frame, params: dict, args):
     return runner.run()
 
 
-def _metrics(result: dict) -> dict:
+def _buy_and_hold(frame, curve) -> float:
+    """Return of simply holding the asset over the window the engine traded.
+
+    Sliced to the equity curve's own timestamps so the comparison covers the
+    same bars: a strategy that could only start after 1400 bars of warm-up must
+    not be compared with a buy-and-hold that started on day one.
+    """
+    import pandas as pd
+
+    if frame is None or not len(curve):
+        return 0.0
+    try:
+        start = frame.index[0]
+        end = frame.index[-1]
+        first = curve[0].get("time")
+        last = curve[-1].get("time")
+        if first and last:
+            window = frame.loc[pd.Timestamp(first):pd.Timestamp(last)]
+            if len(window) > 1:
+                return float(window["close"].iloc[-1] / window["close"].iloc[0] - 1.0)
+    except Exception:
+        pass
+    follow = 0
+    return float(frame["close"].iloc[-1] / frame["close"].iloc[follow] - 1.0) if len(frame) > 1 else 0.0
+
+
+def _metrics(result: dict, frame=None) -> dict:
     """Equity-curve metrics, computed here so the units are unambiguous.
 
     The engine's ``totalReturn`` / ``maxDrawdown`` fields are reported in
@@ -520,8 +601,26 @@ def _metrics(result: dict) -> dict:
         value = result.get(key)
         return float(value) if isinstance(value, (int, float)) else default
 
+    # Exposure is what makes cross-variant comparison honest here: the random
+    # control takes 94 trades where the signal engine takes 4, so "more return"
+    # can be nothing but "more time in the market". grossExposure is a fraction
+    # of equity (0.9 = 90% notional, 2.7 = 3x).
+    exposures = [
+        abs(float(point.get("grossExposure") or 0.0))
+        for point in curve
+        if isinstance(point, dict)
+    ]
+    avg_exposure = sum(exposures) / len(exposures) if exposures else 0.0
+    in_market = sum(1 for value in exposures if value > 1e-9) / len(exposures) if exposures else 0.0
+    buy_hold = _buy_and_hold(frame, curve)
+
     return {
         "return": total_return,
+        "buy_hold": buy_hold,
+        "excess": total_return - buy_hold,
+        "exposure": avg_exposure,
+        "in_market": in_market,
+        "ret_per_exposure": (total_return / avg_exposure) if avg_exposure > 1e-9 else 0.0,
         "max_dd": max_dd,
         "sharpe": num("sharpeRatio"),
         "calmar": num("calmarRatio"),
@@ -630,15 +729,45 @@ def _render(rows: list[dict], symbols: list[str]) -> str:
             )
         )
 
+    # The table that decides whether any of the above means anything: how much
+    # capital was deployed, and whether simply holding the asset did better.
+    lines += [
+        "",
+        "## Exposure and the beta question",
+        "",
+        "`buy & hold` is the asset over the same bars the engine traded."
+        "`excess` is the only column that answers \"did the strategy add anything\".",
+        "`ret/exp` divides return by average gross exposure, so a variant that is"
+        " simply in the market more often does not look clever; it is shown as"
+        " n/a below 0.25x average exposure, where the division is meaningless.",
+        "",
+        "| variant | symbol | ret | buy & hold | excess | avg exposure | time in mkt | ret/exp | trades |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        # Return per unit of exposure is only meaningful when there is exposure
+        # to divide by; a 1%-in-market variant produces a six-digit ratio that
+        # says nothing except "divided by almost zero".
+        ratio = f"{row['ret_per_exposure']:+.1%}" if row["exposure"] >= 0.25 else "n/a"
+        lines.append(
+            "| `{}` | {} | {:.2%} | {:.2%} | {:+.2%} | {:.2f}x | {:.0%} | {} | {} |".format(
+                row["variant"], row["symbol"], row["return"], row["buy_hold"],
+                row["excess"], row["exposure"], row["in_market"], ratio,
+                int(row["closed_trades"]),
+            )
+        )
+
     lines += [
         "",
         "## How to read this",
         "",
-        "1. `random_entry` vs `baseline`: if the real entry is not clearly ahead,",
-        "   the S/R + fractal engine adds no information.",
+        "1. `random_entry` vs the rest, **at comparable exposure**: if random entry",
+        "   is ahead, the S/R + fractal engine adds no information. Compare `excess`",
+        "   and `ret/exp`, never raw `ret` alone: the control trades far more often.",
         "2. `v50_literal` vs `baseline`: how much of the original number came from",
         "   the bugs rather than from the design.",
-        "3. Any `no_*` row within noise of `baseline`: that filter is decoration.",
+        "3. Any row identical to `baseline` to the basis point is a dead switch: the",
+        "   gate it removes never bound. That is a finding, not a failure.",
         "4. `v6_voltarget` vs `baseline`: the refactor should keep most of the return",
         "   and shrink the spread across symbols.",
         "",
@@ -720,7 +849,7 @@ def main(argv=None) -> int:
             code = _code_for(instrument)
             started = time.time()
             result = run_one(code, instrument, frames[base], variant["params"], args)
-            metrics = _metrics(result)
+            metrics = _metrics(result, frames[base])
             rows.append({"variant": variant["id"], "symbol": base, **metrics})
             print(
                 f"[run   ] {variant['id']:<16} {base:<4} "

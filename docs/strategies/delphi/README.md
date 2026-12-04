@@ -72,6 +72,38 @@ QD_STRATEGY_RUNTIME_WORKER=1 SAFE_EXEC_ALLOW_NO_LANDLOCK=1 python3 - <<'EOF'
 EOF
 ```
 
+### 收益必须先过 beta 这一关
+
+报表里有一张 `Exposure and the beta question`:
+
+| 列 | 含义 |
+| --- | --- |
+| `buy & hold` | 同一段时间直接持有该标的的收益（按引擎实际交易的 K 线区间截取） |
+| `excess` | 策略收益 − 持有收益。**唯一能回答"策略有没有加东西"的列** |
+| `avg exposure` | 平均总敞口（0.9 = 九成名义本金，2.7 = 三倍杠杆） |
+| `time in mkt` | 有仓位的 K 线占比 |
+| `ret/exp` | 收益 ÷ 平均敞口；**平均敞口低于 0.25x 时显示 n/a**，否则就是除以接近零 |
+
+为什么必须有这张表:一个"随机入场 + 宽止损"的对照,在牛市里靠**待在场内的时间**
+就能赢过慎重的引擎。不比 `excess` 和 `exposure`,会把 beta 当成 alpha。
+
+`random_sparse` 是同一虚无假设的**低频率**版本(`random_entry_prob=0.002`),
+用来回答:"随机入场赢,是因为它更聪明,还是因为它更频繁?"
+
+### 换时间窗口做样本外
+
+`--start/--end` 现在会真正**截取**数据,而不是只影响下载:
+
+```bash
+# 熊市 / 震荡窗口(缓存没覆盖会自动补下,约 4 万根)
+python3 docs/strategies/delphi/run_local_backtest.py --fetch \
+  --start 2021-11-10 --end 2023-01-01 \
+  --variants baseline,wider_stop,random_entry,random_sparse --symbols BTC
+```
+
+以前这两个参数只管下载,缓存命中后直接拿整段数据跑 —— 那会把"样本外"变成
+"把样本再跑一遍"。现在会按窗口切片;缓存不覆盖时会重下合并,并在日志里说明。
+
 ### 交易太少,先看漏斗
 
 一笔都不成交和"策略失效"看起来一模一样,收益列都是噪声。所以 `diag` 参数会
