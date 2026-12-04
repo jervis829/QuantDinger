@@ -168,6 +168,18 @@ def main(argv=None) -> int:
                 f"exp={metrics['exposure']:>5.2f}x in={metrics['in_market']:>4.0%} "
                 f"({time.time() - started:.1f}s)"
             )
+            # The invariant that would have caught the first run immediately:
+            # a book cannot average more than its own gross cap. Everything
+            # downstream of this number is meaningless if it is violated, so
+            # say so instead of leaving it to be noticed in a -87% drawdown.
+            cap = float(variant["params"].get("core_max_gross", 1.0))
+            if metrics["exposure"] > cap * 1.05:
+                print(
+                    f"[warn  ] {variant['id']} {base}: average exposure "
+                    f"{metrics['exposure']:.2f}x exceeds the {cap:.2f}x cap.\n"
+                    "         The sizing is not doing what the parameters say; "
+                    "do not read the return column."
+                )
             diag_lines = [
                 line.split("[diag]", 1)[1]
                 for line in (result.get("logs") or [])
