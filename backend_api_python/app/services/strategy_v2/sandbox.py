@@ -16,6 +16,8 @@ from typing import Any, Mapping
 import pandas as pd
 
 from app.utils.safe_exec import (
+    ALLOW_NO_LANDLOCK_ENV,
+    allow_no_landlock,
     _redact_sensitive_text,
     _sandbox_transport_decode,
     _sandbox_transport_encode,
@@ -70,6 +72,9 @@ def _clean_worker_environment() -> dict[str, str]:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
+        # The worker installs Landlock after its own environment reset, so the
+        # operator's opt-out has to be handed over here or it is lost.
+        ALLOW_NO_LANDLOCK_ENV: "1" if allow_no_landlock() else "0",
     }
 
 

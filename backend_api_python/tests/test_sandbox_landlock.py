@@ -7,7 +7,9 @@ and only run unconfined when an operator asks for it in so many words.
 """
 from __future__ import annotations
 
+import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -192,3 +194,94 @@ def test_startup_reports_an_unusable_sandbox_as_an_error(monkeypatch, caplog):
     records = _startup(caplog)
     assert [level for level, _ in records] == ["ERROR"]
     assert "Docker Desktop for macOS" in records[0][1]
+
+
+# ---------------------------------------------------------------------------
+# The worker replaces its own environment before applying Landlock. The opt-out
+# has to survive that reset, or setting it in .env has no effect at all.
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _pristine_environ():
+    saved = dict(os.environ)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Landlock is Linux-only")
+def test_worker_keeps_the_opt_out_across_its_environment_reset():
+    with _pristine_environ():
+        os.environ[safe_exec_worker._ALLOW_NO_LANDLOCK_ENV] = "1"
+        safe_exec_worker._reset_worker_environment()
+        assert safe_exec_worker._allow_no_landlock() is True
+
+
+def test_worker_reset_still_drops_every_other_variable():
+    with _pristine_environ():
+        os.environ["DATABASE_URL"] = "postgresql://user:secret@postgres/db"
+        os.environ["SAFE_EXEC_ALLOW_NO_LANDLOCK"] = "1"
+        safe_exec_worker._reset_worker_environment()
+        assert "DATABASE_URL" not in os.environ
+        assert os.environ["QD_SANDBOX_WORKER"] == "1"
+
+
+def test_worker_reset_does_not_invent_consent():
+    with _pristine_environ():
+        os.environ.pop("SAFE_EXEC_ALLOW_NO_LANDLOCK", None)
+        safe_exec_worker._reset_worker_environment()
+        assert safe_exec_worker._allow_no_landlock() is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Landlock is Linux-only")
+def test_worker_actually_runs_unconfined_after_the_reset(monkeypatch, capsys):
+    """Regression: the wipe used to drop the opt-out before Landlock ran."""
+    import app.utils.strategy_runtime_worker  # noqa: F401  (import path sanity)
+    import strategy_runtime_worker
+
+    _simulate_kernel_without_landlock(monkeypatch)
+    with _pristine_environ():
+        os.environ[safe_exec_worker._ALLOW_NO_LANDLOCK_ENV] = "1"
+        safe_exec_worker._reset_worker_environment()
+        safe_exec_worker._apply_landlock_filesystem_policy(Path("/tmp"))
+    assert "WARNING" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Landlock is Linux-only")
+def test_runtime_worker_keeps_the_opt_out_across_its_environment_reset(monkeypatch):
+    import strategy_runtime_worker
+
+    _simulate_kernel_without_landlock(monkeypatch)
+    with _pristine_environ():
+        os.environ[strategy_runtime_worker._ALLOW_NO_LANDLOCK_ENV] = "1"
+        strategy_runtime_worker._reset_worker_environment()
+        assert os.environ[strategy_runtime_worker._ALLOW_NO_LANDLOCK_ENV] == "1"
+        # The strategy runtime worker applies isolation after the reset too.
+        from app.utils import safe_exec_worker as worker
+
+        assert worker._allow_no_landlock() is True
+
+
+def test_strategy_v2_launcher_forwards_the_opt_out(monkeypatch):
+    from app.services.strategy_v2 import sandbox
+
+    with _pristine_environ():
+        os.environ["SAFE_EXEC_ALLOW_NO_LANDLOCK"] = "1"
+        assert sandbox._clean_worker_environment()["SAFE_EXEC_ALLOW_NO_LANDLOCK"] == "1"
+        os.environ.pop("SAFE_EXEC_ALLOW_NO_LANDLOCK", None)
+        assert sandbox._clean_worker_environment()["SAFE_EXEC_ALLOW_NO_LANDLOCK"] == "0"
+
+
+def test_every_worker_launcher_uses_the_shared_environment_builder():
+    """No fourth hand-written copy may skip the opt-out again."""
+    from app.services.strategy_v2 import sandbox
+    from pathlib import Path as _Path
+
+    for source, needle in [
+        (_Path(safe_exec_worker.__file__), "_reset_worker_environment()"),
+        (_Path(sandbox.__file__), "ALLOW_NO_LANDLOCK_ENV"),
+    ]:
+        assert needle in source.read_text()

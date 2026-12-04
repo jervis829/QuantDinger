@@ -916,10 +916,15 @@ def _execute(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    # Popen already supplies a clean environment. Clear it again before any
-    # third-party import so a future caller cannot accidentally weaken that
-    # contract by changing only the parent-side launcher.
+def _reset_worker_environment() -> None:
+    """Replace the inherited environment with the worker's minimal allowlist.
+
+    Only one key survives the reset: the operator's deliberate opt-out for
+    kernels without Landlock. The Landlock step runs *after* this reset and
+    reads that key, so dropping it here would silently re-enable fail-closed
+    and make the opt-out impossible to use. Nothing else is preserved.
+    """
+    allow_no_landlock = os.environ.get(_ALLOW_NO_LANDLOCK_ENV, "")
     os.environ.clear()
     os.environ.update({
         "LANG": "C.UTF-8",
@@ -930,7 +935,15 @@ def main() -> int:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
+        _ALLOW_NO_LANDLOCK_ENV: allow_no_landlock,
     })
+
+
+def main() -> int:
+    # Popen already supplies a clean environment. Clear it again before any
+    # third-party import so a future caller cannot accidentally weaken that
+    # contract by changing only the parent-side launcher.
+    _reset_worker_environment()
     # Keep a private protocol descriptor, then detach untrusted native writes
     # from the parent pipes. Python-level stdout/stderr are also suppressed by
     # _execute, but dup2 protects against C-extension writes to fd 1 or 2.
