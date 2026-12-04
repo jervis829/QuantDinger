@@ -214,6 +214,7 @@ def _log_sandbox_isolation() -> None:
         from app.utils.safe_exec import (
             ALLOW_NO_LANDLOCK_ENV,
             ALLOW_NO_MEMORY_LIMIT_ENV,
+            ALLOW_NO_SECCOMP_ENV,
             sandbox_isolation_status,
         )
 
@@ -225,6 +226,15 @@ def _log_sandbox_isolation() -> None:
         logger.info(
             "Sandbox isolation: landlock ABI=%s + seccomp for strategy and indicator code",
             status["landlock_abi"],
+        )
+    elif status.get("mode") == "python-only":
+        logger.warning(
+            "Sandbox isolation: python only. This platform has neither Landlock nor "
+            "seccomp (%s), so strategy code runs in a separate process with restricted "
+            "builtins, a wall-clock timeout and an output cap -- and nothing else. It "
+            "can read any file the backend can read and open sockets from native code. "
+            "Never expose this instance to other users.",
+            ALLOW_NO_SECCOMP_ENV,
         )
     elif status["allow_no_landlock"]:
         logger.warning(

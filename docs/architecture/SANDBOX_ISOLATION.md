@@ -77,40 +77,42 @@ logs a warning at startup, another every time it builds a sandbox worker with
 the flag on, and the worker repeats it on stderr so it appears in the strategy's
 error text.
 
-## The second ceiling: memory
+## When the platform is not Linux
 
-Landlock is not the only thing a platform can fail to provide. Strategy
-*discovery* runs untrusted `initialize` code, so the worker caps its own address
-space with `setrlimit(RLIMIT_AS)` before importing third-party modules. Two
-platforms cannot do that:
+The boundary above is three separate kernel capabilities, and a platform can
+provide some, all, or none of them. Each has its own opt-out because each is a
+separate decision with a separate cost.
 
-- **Windows** - no rlimits; the parent process owns a Job object instead, and
-  the worker is told so via `parent_memory_limit`.
-- **macOS** - `resource.RLIMIT_AS` exists and the call may even succeed, but the
-  kernel does not honour it for `mmap` allocations, which is exactly how numpy
-  and pandas allocate. There is no substitute ceiling.
+| Capability | Mechanism | Flag | Missing on |
+| --- | --- | --- | --- |
+| Filesystem confinement | Landlock | `SAFE_EXEC_ALLOW_NO_LANDLOCK` | kernels without `CONFIG_SECURITY_LANDLOCK`, macOS, Windows |
+| Syscall filtering | seccomp-BPF (no sockets, `execve`, `fork`, `ptrace`, SysV IPC) | `SAFE_EXEC_ALLOW_NO_SECCOMP` | macOS, Windows |
+| Address-space ceiling | `setrlimit(RLIMIT_AS)` before third-party imports | `SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT` | macOS (`RLIMIT_AS` exists but is not honoured for `mmap`, which is how numpy allocates); Windows uses a parent Job object instead |
 
-On those platforms discovery fails closed:
+Without the flags the workers fail closed, which is the intended default: a
+sandbox that silently degrades is worse than no sandbox, because operators stop
+looking. With them set, the sandbox on macOS is:
 
-```
-Sandbox worker error: RuntimeError: strategy sandbox memory limit could not be
-applied (this platform has no RLIMIT_AS (darwin)). Discovery executes untrusted
-initialize() code, so it is refused rather than run without a ceiling. Set
-SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1 to accept a sandbox bounded by wall clock and
-output size only ...
-```
+- **still true**: a separate process, `-I` and a clean environment, restricted
+  builtins, a wall-clock timeout, an output cap, and a Python-level socket block;
+- **not true**: strategy code can read any file the backend can read (including
+  `/app/.env`), can open sockets from a native extension, and can exhaust the
+  host's memory.
 
-`SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1` is the opt-out, and it is deliberately a
-separate decision from the Landlock one: the two failures have different causes
-(a kernel capability versus a kernel promise) and different costs. With it set,
-a runaway allocation in strategy code can exhaust the host's memory; the wall
-clock and the output cap still apply, so a slow or verbose strategy is still
-contained.
+That combination is appropriate for a single operator running their own code on
+their own laptop, and for nothing else.
 
-Each limit is applied independently. That is not cosmetic: the earlier code
-wrapped all four `setrlimit` calls in a single `try`, so a kernel refusing
-`RLIMIT_AS` also silently dropped `RLIMIT_CPU`, `RLIMIT_FSIZE` and
-`RLIMIT_NOFILE`. A worker with no CPU ceiling is worse than the bug it reported.
+Two implementation notes that matter if you touch this code:
+
+- **Every flag must reach every worker.** Discovery and the runtime callback
+  worker are separate processes with their own environment allowlists. A flag
+  that is set in `.env` but not forwarded is indistinguishable from not setting
+  it, and the symptom is a refusal, not a warning. Both channels are pinned by
+  `tests/test_sandbox_platform_gates.py`.
+- **Each limit is applied independently.** The memory limit used to be set in
+  the same `try` as `RLIMIT_CPU`, `RLIMIT_FSIZE` and `RLIMIT_NOFILE`, so a kernel
+  refusing `RLIMIT_AS` silently dropped the other three as well. A worker with
+  no CPU ceiling is worse than the bug it reported.
 
 ## Confirming which mode a running instance is in
 
@@ -127,6 +129,7 @@ docker compose logs backend | grep "Sandbox isolation"
 | `ERROR ... unavailable` | No Landlock and no flag: every run will fail. |
 | `WARNING ... Sandbox memory: unenforced` | The memory flag is active: no address-space ceiling. |
 | `ERROR ... Sandbox memory: unenforced` | No memory ceiling and no flag: discovery will fail. |
+| `WARNING ... python only` | Landlock and seccomp are both absent and opted out of. |
 
 The warning and error lines also appear if the flag was set in the wrong file -
 a `WARNING` where you expected `INFO`, or an `ERROR` despite the flag, means it
@@ -137,7 +140,10 @@ never reached the process. `.env` reaches the backend because it is mounted at
 
 `tests/test_sandbox_landlock.py` pins the default (fail closed), the opt-in
 plumbing, the wording of the diagnostic, and - by simulating an ENOSYS kernel -
-both outcomes. `tests/test_sandbox_memory_limit.py` does the same for the memory
-ceiling, including the regression where one refused limit discarded the others. `tests/test_safe_exec.py` and `tests/test_sandbox_numpy_file_io.py`
+both outcomes. `tests/test_sandbox_memory_limit.py` does the same for the memory ceiling,
+including the regression where one refused limit discarded the others.
+`tests/test_sandbox_platform_gates.py` covers the non-Linux path: the refusal,
+the consent, what each warning admits, and that all three flags reach both
+worker processes. `tests/test_safe_exec.py` and `tests/test_sandbox_numpy_file_io.py`
 exercise the boundary itself: file reads outside the approved roots, network
 calls and `os.exec` must all be refused.

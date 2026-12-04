@@ -408,15 +408,25 @@ def _prepare_runtime(confined: bool) -> None:
             "         confinement. Fine on a machine you control; use --confined on Linux."
         )
         if sys.platform == "darwin":
-            # Discovery refuses to run untrusted initialize() code without a
-            # memory ceiling. macOS keeps RLIMIT_AS in the resource module but
-            # does not honour it for mmap allocations, so there is no ceiling to
-            # apply and the worker fails closed. Same bargain as Landlock above.
+            # macOS provides none of the three kernel boundaries the sandbox
+            # wants: Landlock and seccomp are Linux facilities, and RLIMIT_AS is
+            # present in the resource module but not honoured for mmap -- which
+            # is how numpy and pandas allocate. Each is a separate opt-out
+            # because each is a separate capability, and the worker refuses to
+            # start without one, so they are set together and the cost is stated
+            # once, here, instead of in three tracebacks.
             os.environ.setdefault("SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT", "1")
+            os.environ.setdefault("SAFE_EXEC_ALLOW_NO_SECCOMP", "1")
             print(
-                "[env   ] SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1: macOS cannot cap the sandbox's\n"
-                "         address space, so a runaway allocation can exhaust this machine.\n"
-                "         Accepted for a single-user laptop; never do this on a shared host."
+                "[env   ] macOS has no kernel sandbox, so two more opt-outs are set:\n"
+                "           SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1  no address-space ceiling\n"
+                "           SAFE_EXEC_ALLOW_NO_SECCOMP=1       no syscall filter\n"
+                "         Still true: separate process, clean environment, restricted\n"
+                "         builtins, wall-clock timeout, output cap, Python-level socket\n"
+                "         block (native code can bypass that last one).\n"
+                "         Not true: strategy code can read any file this process can\n"
+                "         read, and can exhaust this machine's memory.\n"
+                "         Right for a single-user laptop. Never for a shared host."
             )
     bootstrap_app()
 

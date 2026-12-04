@@ -117,6 +117,7 @@ A 的好处:`docs/strategies/delphi/data/` 里的 CSV 已经下好,挂到 `/repo
 | --- | --- | --- |
 | `this repo needs Python 3.10 or newer` | 用了 Xcode 的 python3(3.9) | 上面的 A 或 B |
 | `missing python packages: numpy, pandas` | 系统 python 没装科学计算包 | `python3 -m venv .venv-backtest && .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt` |
+| `sandbox network isolation requires Linux` / `sandbox filesystem isolation requires Linux` | macOS 没有 seccomp / Landlock，这两个是 Linux 内核设施 | runner 在 darwin 上自动设 `SAFE_EXEC_ALLOW_NO_SECCOMP=1`；手工跑就照报错里给的变量名设 |
 | `strategy sandbox memory limit could not be applied` | macOS 内核不执行 `RLIMIT_AS`（numpy 走的 mmap 不受限），worker 因此拒绝运行 | runner 在 darwin 上自动设 `SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1` 并告警；手工跑就自己加这个环境变量 |
 | `the v2 engine needs a package that is not installed here: flask` | venv 里只装了 numpy/pandas | 同上；引擎链上还要 `flask` / `prometheus_client` / `cryptography`,**都只是为了能被 import,回测本身不用** |
 | `repo data client unavailable` → `could not download` | 网络到不了币安（公司网/代理/TLS 拦截） | 挂代理，或手动放 CSV 到 `data/BTCUSDT_1h.csv` |

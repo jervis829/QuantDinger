@@ -17,7 +17,11 @@ import pandas as pd
 
 from app.utils.safe_exec import (
     ALLOW_NO_LANDLOCK_ENV,
+    ALLOW_NO_MEMORY_LIMIT_ENV,
+    ALLOW_NO_SECCOMP_ENV,
     allow_no_landlock,
+    allow_no_memory_limit,
+    allow_no_seccomp,
     _redact_sensitive_text,
     _sandbox_transport_decode,
     _sandbox_transport_encode,
@@ -72,9 +76,13 @@ def _clean_worker_environment() -> dict[str, str]:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
-        # The worker installs Landlock after its own environment reset, so the
-        # operator's opt-out has to be handed over here or it is lost.
+        # The worker applies its OS isolation after its own environment reset,
+        # so every opt-out has to be handed over here or it is lost -- and a lost
+        # opt-out is not a warning, it is the worker refusing to start on a
+        # platform that cannot provide that boundary at all.
         ALLOW_NO_LANDLOCK_ENV: "1" if allow_no_landlock() else "0",
+        ALLOW_NO_MEMORY_LIMIT_ENV: "1" if allow_no_memory_limit() else "0",
+        ALLOW_NO_SECCOMP_ENV: "1" if allow_no_seccomp() else "0",
     }
 
 

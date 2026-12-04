@@ -27,6 +27,9 @@ _ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
 # operator's acceptance of an uncapped worker reaches the process that decides
 # whether to refuse.
 _ALLOW_NO_MEMORY_LIMIT_ENV = "SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT"
+# seccomp is a Linux-only facility; macOS and Windows have no equivalent that a
+# Python process can install. Same opt-out shape as the other two.
+_ALLOW_NO_SECCOMP_ENV = "SAFE_EXEC_ALLOW_NO_SECCOMP"
 _TYPE_KEY = "__quantdinger_sandbox_type__"
 _STRATEGY_TYPE_KEY = "__quantdinger_strategy_type__"
 _DEFAULT_OUTPUT_LIMIT = 32 * 1024 * 1024
@@ -95,6 +98,29 @@ def _allow_no_memory_limit() -> bool:
     }
 
 
+def _allow_no_seccomp() -> bool:
+    """Whether the operator accepted running without syscall filtering."""
+    return str(os.environ.get(_ALLOW_NO_SECCOMP_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _warn_isolation_downgrade(mechanism: str, flag: str, cost: str) -> None:
+    """Say what was dropped, on stderr, where the strategy's error text shows it."""
+    sys.stderr.write(f"WARNING: {flag} is set and this is not Linux; {mechanism} is off. {cost}\n")
+    sys.stderr.flush()
+
+
+def _platform_isolation_failure(capability: str, mechanism: str, flag: str) -> str:
+    """Explain a Linux-only boundary to someone who is not on Linux."""
+    return (
+        f"sandbox {capability} isolation requires Linux: {mechanism} is a Linux "
+        f"kernel facility and neither macOS nor Windows exposes an equivalent a "
+        f"Python process can install. Set {flag}=1 to run without it, or run the "
+        "backend on Linux."
+    )
+
+
 def _landlock_failure(abi: int, error: int) -> str:
     """Explain a missing Landlock ABI in terms an operator can act on.
 
@@ -125,7 +151,17 @@ def _landlock_failure(abi: int, error: int) -> str:
 def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
     """Deny application, secret, procfs, and arbitrary host-file access on Linux."""
     if not sys.platform.startswith("linux"):
-        raise RuntimeError("sandbox filesystem isolation requires Linux")
+        if _allow_no_landlock():
+            _warn_isolation_downgrade(
+                "filesystem confinement",
+                _ALLOW_NO_LANDLOCK_ENV,
+                "Untrusted code can read every file this process can read, "
+                "including /app/.env.",
+            )
+            return
+        raise RuntimeError(
+            _platform_isolation_failure("filesystem", "Landlock", _ALLOW_NO_LANDLOCK_ENV)
+        )
 
     import ctypes
 
@@ -233,7 +269,18 @@ def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
 def _apply_seccomp_capability_policy() -> None:
     """Deny networking, process control, execution, and cross-process IPC."""
     if not sys.platform.startswith("linux"):
-        raise RuntimeError("sandbox network isolation requires Linux")
+        if _allow_no_seccomp():
+            _warn_isolation_downgrade(
+                "seccomp syscall filtering",
+                _ALLOW_NO_SECCOMP_ENV,
+                "No kernel denial of sockets, execve, fork, ptrace or SysV IPC; "
+                "only the Python-level socket patch in this worker remains, which a "
+                "native extension can go around.",
+            )
+            return
+        raise RuntimeError(
+            _platform_isolation_failure("network", "seccomp", _ALLOW_NO_SECCOMP_ENV)
+        )
 
     import ctypes
     import platform
@@ -982,6 +1029,7 @@ def _worker_environment() -> dict[str, str]:
         "MKL_NUM_THREADS": "1",
         _ALLOW_NO_LANDLOCK_ENV: os.environ.get(_ALLOW_NO_LANDLOCK_ENV, ""),
         _ALLOW_NO_MEMORY_LIMIT_ENV: os.environ.get(_ALLOW_NO_MEMORY_LIMIT_ENV, ""),
+        _ALLOW_NO_SECCOMP_ENV: os.environ.get(_ALLOW_NO_SECCOMP_ENV, ""),
     }
 
 
