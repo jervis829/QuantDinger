@@ -314,4 +314,20 @@ F6（上限与 risk 预算两种约束的定量结果）、F8（确定性）、v
 本地版（`run_local_backtest.py`）的变体名：`baseline` / `v50_literal` /
 `dayroll_off` / `stop_clamp` / `cooldown_off` / `impulse_v50` / `risk_live` /
 `breakout_only` / `both_engines` / `no_sr_touch` / `no_pullback` / `no_slope` /
-`no_reversal_exit` / `random_entry` / `v6_voltarget` / `v6_heat_3`。
+`no_reversal_exit` / `random_entry` / `v6_voltarget` / `v6_heat_3`，以及
+**按 2023-10~2026-07 BTC 漏斗排序的阶梯**：`no_break_required` /
+`multi_pb` / `rearm_12` / `wider_stop` / `arm_96`。
+
+阶梯不是"把参数都放松一遍"，每一行对应漏斗里的一个大数字：
+
+| 变体 | 关掉什么 | 对应漏斗里的哪一列 |
+| --- | --- | --- |
+| `no_break_required` | `require_fresh_impulse` | `gate_impulse_not_ready`（要求 48H 突破） |
+| `multi_pb` | `one_pb_per_impulse` | `gate_impulse_used`（脉冲只能用一次） |
+| `rearm_12` | 缩短 `impulse_rearm_bars` | 同上，但保留结构 |
+| `wider_stop` | `sr_max_stop_atr` 6→9 | `stop_rejected_wide` |
+| `arm_96` | 延长 `fractal_arm_bars` | `arm_expired` |
+
+`impulse` 的两半在实现里是分开的，因为**原因不同、修法不同**：
+`require_fresh_impulse` 是"只在突破后的回撤里买"（结构性），
+`one_pb_per_impulse` 是"这次突破只能用一次"（记账）。漏斗会把两者分开计数。

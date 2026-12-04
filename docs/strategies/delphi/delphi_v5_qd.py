@@ -75,7 +75,8 @@ that shipped inside the original class.
 # @param sr_min_stop_atr float 3.5 Minimum usable stop width; narrower setups are skipped
 # @param sr_max_stop_atr float 6.0 Maximum usable stop width; wider setups are skipped
 # @param stop_mode str gate gate = reject unusable structure (v5.1); clamp = move the stop inside the band (v5.0)
-# @param one_pb_per_impulse bool true Allow only the first valid pullback per impulse
+# @param require_fresh_impulse bool true Require a fresh 48H break before arming a pullback (v5.0: yes)
+# @param one_pb_per_impulse bool true Allow only one pullback per impulse
 # @param impulse_dedupe bool true Require a genuinely new impulse before re-arming after an entry
 # @param impulse_rearm_bars int 48 Bars before a still-valid impulse may be counted again
 # @param fractal_arm_bars int 36 Bars an armed fractal stays valid
@@ -158,6 +159,7 @@ def initialize(context):
         "book": _empty_book(),
         "cooldown_until": -1,
         "rng": 0,
+        "impulse_block": "",
         "diag": {
             "bars": 0,
             "warmup": 0,
@@ -166,6 +168,8 @@ def initialize(context):
             "gate_dist_far": 0,
             "fractals": 0,
             "gate_impulse": 0,
+            "gate_impulse_not_ready": 0,
+            "gate_impulse_used": 0,
             "gate_sr_distance": 0,
             "gate_pullback": 0,
             "armed_long": 0,
@@ -404,15 +408,45 @@ def _update_impulse(st, idx, close, h_ch, l_ch, allow_long, allow_short, p):
 
 
 def _impulse_allows(st, is_long, p):
-    if not p["one_pb_per_impulse"]:
-        return True
+    """Can a fractal in this direction be armed on this bar?
+
+    Two requirements that the audit needs apart, because they have different
+    causes and different fixes:
+
+    * ``require_fresh_impulse`` - the current trend phase must have broken a 48H
+      extreme and not fallen back through it. This is "only buy pullbacks that
+      follow a breakout"; it is the structural half.
+    * ``one_pb_per_impulse``   - that impulse may be spent once. This is the
+      bookkeeping half.
+
+    ``st["impulse_block"]`` records which one refused, so the diagnostic funnel
+    can say "no breakout" or "already used" instead of one undifferentiated
+    count. v5.0 required both, and this box shipped with both on.
+    """
     if is_long:
-        if not st["bull_ready"]:
+        if p["require_fresh_impulse"] and not st["bull_ready"]:
+            st["impulse_block"] = "not_ready"
             return False
-        return not (p["impulse_dedupe"] and st["bull_used"])
-    if not st["bear_ready"]:
+        if p["one_pb_per_impulse"] and p["impulse_dedupe"] and st["bull_used"]:
+            st["impulse_block"] = "used"
+            return False
+        return True
+    if p["require_fresh_impulse"] and not st["bear_ready"]:
+        st["impulse_block"] = "not_ready"
         return False
-    return not (p["impulse_dedupe"] and st["bear_used"])
+    if p["one_pb_per_impulse"] and p["impulse_dedupe"] and st["bear_used"]:
+        st["impulse_block"] = "used"
+        return False
+    return True
+
+
+def _count_impulse_block(st):
+    """Attribute an impulse refusal to its cause, not just to "impulse"."""
+    st["diag"]["gate_impulse"] += 1
+    if st.get("impulse_block") == "used":
+        st["diag"]["gate_impulse_used"] += 1
+    else:
+        st["diag"]["gate_impulse_not_ready"] += 1
 
 
 def _read_params(context):
@@ -437,6 +471,7 @@ def _read_params(context):
         "sr_min_stop_atr": float(get("sr_min_stop_atr", 3.5)),
         "sr_max_stop_atr": float(get("sr_max_stop_atr", 6.0)),
         "stop_mode": str(get("stop_mode", "gate") or "gate"),
+        "require_fresh_impulse": bool(get("require_fresh_impulse", True)),
         "one_pb_per_impulse": bool(get("one_pb_per_impulse", True)),
         "impulse_dedupe": bool(get("impulse_dedupe", True)),
         "impulse_rearm_bars": int(get("impulse_rearm_bars", 48)),
@@ -661,7 +696,7 @@ def handle_data(context, data):
             if allow_long and ftype == "BOT":
                 impulse_ok = _impulse_allows(st, True, p)
                 if not impulse_ok:
-                    st["diag"]["gate_impulse"] += 1
+                    _count_impulse_block(st)
                     hits = []
                 else:
                     levels = [ema20_d, ema50_d]
@@ -683,7 +718,7 @@ def handle_data(context, data):
             elif allow_short and ftype == "TOP":
                 impulse_ok = _impulse_allows(st, False, p)
                 if not impulse_ok:
-                    st["diag"]["gate_impulse"] += 1
+                    _count_impulse_block(st)
                     hits = []
                 else:
                     levels = [ema20_d, ema50_d]

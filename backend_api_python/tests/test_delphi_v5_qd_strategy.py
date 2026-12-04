@@ -139,6 +139,8 @@ def test_every_audit_switch_exists_in_the_port(source):
         "stop_mode",
         "cooldown_bars",
         "impulse_dedupe",
+        "require_fresh_impulse",
+        "one_pb_per_impulse",
         "impulse_rearm_bars",
         "max_notional_frac",
         "sizing_model",
@@ -206,3 +208,9 @@ def test_diagnostic_counters_explain_a_quiet_run(source, frame):
     )
     assert rejections > 0
     assert counters["gate_impulse"] > 0
+    # The impulse refusal must say *why*: structure (no fresh 48H break) or
+    # bookkeeping (impulse already spent). One undifferentiated count answers
+    # "which gate" but not "which fix".
+    assert counters["gate_impulse"] == (
+        counters["gate_impulse_not_ready"] + counters["gate_impulse_used"]
+    )
