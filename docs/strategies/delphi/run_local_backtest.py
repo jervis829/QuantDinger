@@ -171,6 +171,12 @@ def build_variants() -> list[dict]:
         variant("wider_stop", "结构止损上限放宽到9ATR",
                 "9 of 14 confirmed setups were rejected for being wider than sr_max_stop_atr",
                 sr_max_stop_atr=9.0, sr_min_stop_atr=2.5),
+        variant("wide_accept", "接受任意宽度的结构止损",
+                "n, not another knob. Sizing is already risk-normalised "
+                "(notional = risk_pct * close / stop_dist), so a 20 ATR stop risks the same 1% as a "
+                "3 ATR one -- rejecting wide setups buys nothing but a smaller sample. This variant "
+                "accepts them all, which is the only way the pooled t-statistic can move.",
+                sr_max_stop_atr=30.0, sr_min_stop_atr=1.0),
         variant("arm_96", "分型确认窗口36H→96H",
                 "buying time for the right-side confirmation instead of loosening a rule",
                 fractal_arm_bars=96),

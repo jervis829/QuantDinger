@@ -138,3 +138,31 @@ def test_buy_and_hold_uses_the_bars_the_engine_traded(runner):
 
     # 150 -> 199, not 100 -> 199: the first 50 bars are warm-up
     assert runner._buy_and_hold(frame, curve) == pytest.approx(199 / 150 - 1)
+
+
+def test_wide_accept_only_loosens_the_stop_band(runner):
+    """The n-expansion variant must differ from wider_stop in the band alone.
+
+    Sizing is risk-normalised downstream (notional = risk_pct * close / stop_dist),
+    so a 20 ATR stop risks the same 1% as a 3 ATR one. Accepting wide setups
+    therefore costs nothing but a wider stop -- which is what makes it a fair test
+    of whether the sample, rather than the rule, is what is missing.
+    """
+    by_id = {v["id"]: v for v in runner.build_variants()}
+    wide, accept = by_id["wider_stop"]["params"], by_id["wide_accept"]["params"]
+
+    changed = {k for k in set(wide) | set(accept) if wide.get(k) != accept.get(k)}
+
+    assert changed == {"sr_max_stop_atr", "sr_min_stop_atr"}
+    assert accept["sr_max_stop_atr"] == 30.0
+    assert accept["sr_min_stop_atr"] == 1.0
+
+
+def test_every_variant_is_named_and_explained(runner):
+    variants = runner.build_variants()
+    ids = [v["id"] for v in variants]
+
+    assert len(ids) == len(set(ids))
+    assert all(v["title"] and v["why"] for v in variants)
+    # baseline must stay the untouched reference: every other row is read against it
+    assert next(v for v in variants if v["id"] == "baseline")["params"] == runner.BASE

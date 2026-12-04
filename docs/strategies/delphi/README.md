@@ -167,6 +167,13 @@ python3 docs/strategies/delphi/run_local_backtest.py --diagnose --symbols BTC
 
 计数器是累计值,每 250 根 K 线输出一行,最后一行才是全量结果。
 
+**`stop_rejected_wide` 是唯一一个不该"修"的漏斗。** 仓位本来就是按止损距离
+反比缩放的(`notional = risk_pct × close / stop_dist`),一个 20 ATR 的止损和一个
+3 ATR 的止损亏掉的是同样 1% 的权益。也就是说"止损太宽就放弃"并没有换来更低
+的风险,只换来了更小的样本 —— 8 个标的 7 年才 97 笔,合并 t 只有 0.9。
+`wide_accept` 就是把这个否决拆掉、让样本变大的那一行。**当 t 卡在 1 附近时,
+正确的动作是加样本,不是调参。**
+
 ### 报错怎么办
 
 **`ModuleNotFoundError: No module named 'flask_cors'`** —— 以前会在这里挂掉，现在不会了。
