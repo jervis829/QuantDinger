@@ -86,10 +86,32 @@ numpy + pandas。runner 现在会先试真正的 `app`，失败就注册一个�
 
 这是**正常**的，不是降级运行：数据加载和引擎都是真代码，只是跳过了 Web 层。
 
+**`TypeError: unsupported operand type(s) for |: '_GenericAlias' and 'NoneType'`**
+—— 解释器太老。Xcode 自带的 `/usr/bin/python3` 是 3.9,而 v2 引擎用了 PEP 604
+的 `int | None`,3.9 会在 import 时就求值它,所以炸在 `market_context.py` 里。
+两条路,任选:
+
+```bash
+# A) 用你已经构建好的后端镜像跑,不装任何东西(python 3.12 + pandas 都在里面)
+cd ~/quantdinger-src
+docker run --rm -v "$PWD:/repo" -w /repo --entrypoint python \
+  quantdinger-backend:local \
+  docs/strategies/delphi/run_local_backtest.py --variants baseline --symbols BTC
+
+# B) 装个新解释器
+brew install python@3.12 && python3.12 -m venv .venv-backtest \
+  && .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt \
+  && .venv-backtest/bin/python docs/strategies/delphi/run_local_backtest.py --list-variants
+```
+
+A 的好处:`docs/strategies/delphi/data/` 里的 CSV 已经下好,挂到 `/repo` 直接复用,
+不会重下;结果照样写回宿主的 `out/`。镜像名用 `docker images | grep quantdinger` 确认。
+
 其它常见报错：
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
+| `this repo needs Python 3.10 or newer` | 用了 Xcode 的 python3(3.9) | 上面的 A 或 B |
 | `missing python packages: numpy, pandas` | 系统 python 没装科学计算包 | `python3 -m venv .venv-backtest && .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt` |
 | `repo data client unavailable` → `could not download` | 网络到不了币安（公司网/代理/TLS 拦截） | 挂代理，或手动放 CSV 到 `data/BTCUSDT_1h.csv` |
 | `no candles returned` | 该标的没有永续合约 | 换 `--exchange`，或改用现货符号 |

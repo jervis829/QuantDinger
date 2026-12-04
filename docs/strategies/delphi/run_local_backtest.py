@@ -47,6 +47,7 @@ import argparse
 import csv
 import json
 import os
+import platform
 import sys
 import time
 import types
@@ -205,7 +206,31 @@ def bootstrap_app() -> None:
 
 
 def preflight() -> None:
-    """Fail once, clearly, if the two packages this runner needs are missing."""
+    """Fail once, clearly, on the two things that actually break first.
+
+    Both failures are misleading at the point where they surface:
+    ``ModuleNotFoundError: flask_cors`` names a package backtesting never uses,
+    and ``TypeError: unsupported operand type(s) for |`` comes from a repo
+    module the reader has no reason to open. So check here instead.
+    """
+    if sys.version_info < (3, 10):
+        on = ".".join(str(part) for part in tuple(sys.version_info)[:3])
+        raise SystemExit(
+            f"this repo needs Python 3.10 or newer; you are on {on}.\n"
+            "Xcode's /usr/bin/python3 is 3.9, and the v2 engine uses PEP 604 unions\n"
+            "(`int | None`) that 3.9 evaluates at import time.\n\n"
+            "Option A - run it in the backend image you already built (nothing to install):\n"
+            "  docker run --rm -v \"$PWD:/repo\" -w /repo --entrypoint python \\\n"
+            "    quantdinger-backend:local \\\n"
+            "    docs/strategies/delphi/run_local_backtest.py --variants baseline --symbols BTC\n"
+            "  (image name: `docker images | grep quantdinger`; it has python 3.12 + pandas)\n\n"
+            "Option B - install a modern interpreter:\n"
+            "  brew install python@3.12\n"
+            "  python3.12 -m venv .venv-backtest\n"
+            "  .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt\n"
+            "  .venv-backtest/bin/python docs/strategies/delphi/run_local_backtest.py --list-variants\n"
+        )
+
     missing = []
     for name in ("numpy", "pandas"):
         try:
