@@ -77,7 +77,10 @@ def execute_agent_job(job_id: str) -> None:
                 raise agent_jobs.JobCancelledError("JOB_CANCELLED")
             agent_jobs._publish_progress(job_id, event)
 
-        result = _execute(kind, dict(request_payload), _progress)
+        # The Celery worker has no request context; bind the tenant the job
+        # was submitted under before any tenant-scoped service runs.
+        with agent_jobs.job_tenant_scope(int(row.get("user_id") or 0), request_payload):
+            result = _execute(kind, dict(request_payload), _progress)
         if agent_jobs._set_result(job_id, result):
             agent_jobs._publish_progress(
                 job_id,
