@@ -1,3 +1,12 @@
+# Everything run_local_backtest.py needs, and nothing else.
+# Requires Python 3.10+ (the v2 engine uses PEP 604 unions such as `int | None`).
+# Verified on Python 3.12 with exactly these six packages: numpy, pandas,
+# requests, plus three that the engine imports transitively but never uses for
+# backtesting -- Flask (app.tenancy.context), prometheus_client (metrics) and
+# cryptography (crypto helpers). Installing the full backend stack is not needed.
 numpy>=1.24
 pandas>=2.0
 requests>=2.31
+flask>=2.2
+prometheus_client>=0.17
+cryptography>=41

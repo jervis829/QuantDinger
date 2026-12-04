@@ -418,8 +418,30 @@ def _code_for(instrument: str) -> str:
     return source.replace(marker, f'INSTRUMENT = "{instrument}"')
 
 
+def runner_class():
+    """Import the engine, and turn a missing package into an instruction.
+
+    ``app.services.strategy_v2.runtime`` pulls in tenancy context (Flask),
+    metrics (prometheus_client) and crypto helpers (cryptography) on the way.
+    None of that is used by a backtest, but all of it must be importable, and
+    a bare ModuleNotFoundError here reads like the script is broken.
+    """
+    try:
+        from app.services.strategy_v2.runtime import StrategyV2BacktestRunner
+    except ModuleNotFoundError as exc:
+        name = getattr(exc, "name", "") or ""
+        if name.split(".")[0] in {"numpy", "pandas"}:
+            raise  # preflight() already explained this one
+        raise SystemExit(
+            f"the v2 engine needs a package that is not installed here: {name or exc}\n"
+            "The runner needs six packages, not the whole backend (no database, no Celery):\n"
+            "  pip install -r docs/strategies/delphi/requirements-local.txt\n"
+        ) from exc
+    return StrategyV2BacktestRunner
+
+
 def run_one(code: str, instrument: str, frame, params: dict, args):
-    from app.services.strategy_v2.runtime import StrategyV2BacktestRunner
+    StrategyV2BacktestRunner = runner_class()
 
     runner = StrategyV2BacktestRunner(
         code=code,

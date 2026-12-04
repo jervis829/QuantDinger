@@ -21,7 +21,7 @@
 | `delphi_v5_1_fixed.py` | QuantPlatform SDK 原版修复（给那套平台用） | 作为 `code` 上传 |
 | `delphi_v6_vol_target.py` | QuantPlatform SDK 上的波动率目标重构版 | 同上 |
 | `run_ablation.py` | 对着 QuantPlatform API 跑同一套消融 | `--dry-run` 先看计划 |
-| `requirements-local.txt` | 本地 runner 只需要的三个包（numpy/pandas/requests），**不要**装整个后端依赖 | `pip install -r ...` |
+| `requirements-local.txt` | 本地 runner 需要的**全部**依赖（6 个包），**不要**装整个后端 | `pip install -r ...` |
 | `tests/test_delphi_v5_qd_strategy.py` | 移植版 7 个测试（真的会成交，不是空曲线） | `pytest tests/test_delphi_v5_qd_strategy.py` |
 | `tests/test_delphi_v5_1_logic.py` | 原版 29 个测试（桩 SDK，逐项验证 8 个修复） | `pytest tests/test_delphi_v5_1_logic.py` |
 
@@ -104,6 +104,10 @@ brew install python@3.12 && python3.12 -m venv .venv-backtest \
   && .venv-backtest/bin/python docs/strategies/delphi/run_local_backtest.py --list-variants
 ```
 
+B 的依赖就 6 个包(`requirements-local.txt`),引擎链上会 `import` 到 Flask、
+prometheus_client、cryptography —— 它们只为满足导入,回测路径一行都用不到,
+所以**不要**去装整个后端。
+
 A 的好处:`docs/strategies/delphi/data/` 里的 CSV 已经下好,挂到 `/repo` 直接复用,
 不会重下;结果照样写回宿主的 `out/`。镜像名用 `docker images | grep quantdinger` 确认。
 
@@ -113,6 +117,7 @@ A 的好处:`docs/strategies/delphi/data/` 里的 CSV 已经下好,挂到 `/repo
 | --- | --- | --- |
 | `this repo needs Python 3.10 or newer` | 用了 Xcode 的 python3(3.9) | 上面的 A 或 B |
 | `missing python packages: numpy, pandas` | 系统 python 没装科学计算包 | `python3 -m venv .venv-backtest && .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt` |
+| `the v2 engine needs a package that is not installed here: flask` | venv 里只装了 numpy/pandas | 同上；引擎链上还要 `flask` / `prometheus_client` / `cryptography`,**都只是为了能被 import,回测本身不用** |
 | `repo data client unavailable` → `could not download` | 网络到不了币安（公司网/代理/TLS 拦截） | 挂代理，或手动放 CSV 到 `data/BTCUSDT_1h.csv` |
 | `no candles returned` | 该标的没有永续合约 | 换 `--exchange`，或改用现货符号 |
 | 回测 0 笔成交、曲线是平的 | 环境变量没生效，或区间太短没完成预热（1400 根 1H） | 见上一节；确认 `QD_STRATEGY_RUNTIME_WORKER=1` |
