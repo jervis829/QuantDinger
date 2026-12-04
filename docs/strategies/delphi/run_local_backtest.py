@@ -508,10 +508,59 @@ def _metrics(result: dict) -> dict:
         "calmar": num("calmarRatio"),
         "closed_trades": num("totalTrades"),
         "executions": num("totalExecutions"),
-        "win_rate": num("winRate"),
+        # The engine reports winRate as a percentage (25.0 for 25%); the report
+        # formats fractions, so normalise here rather than in every formatter.
+        "win_rate": num("winRate") / 100.0,
         "fees": num("totalCommission"),
         "final_equity": final,
     }
+
+
+def _explain_diag(payload: str) -> str:
+    """Turn ``key=count`` pairs into a readable rejection funnel.
+
+    The counters are cumulative and some overlap (a bar can be both trend-flat
+    and far from the average), so this prints them in pipeline order with a
+    one-line gloss rather than pretending they sum to anything.
+    """
+    counts = {}
+    for token in payload.split():
+        if "=" not in token:
+            continue
+        key, _, value = token.partition("=")
+        try:
+            counts[key] = int(value)
+        except ValueError:
+            pass
+    gloss = [
+        ("bars", "1H bars processed"),
+        ("warmup", "skipped: warm-up / before trade_start"),
+        ("gate_no_trend", "skipped: daily trend not established"),
+        ("fractals", "fractals found"),
+        ("gate_impulse", "fractals rejected: impulse already used"),
+        ("gate_sr_distance", "fractals rejected: extreme not near EMA20/50/neck"),
+        ("gate_pullback", "fractals rejected: pullback too shallow"),
+        ("armed_long", "armed long"),
+        ("armed_short", "armed short"),
+        ("arm_expired", "arms expired before confirmation"),
+        ("arm_invalidated", "arms invalidated (structure broken / trend lost)"),
+        ("confirmed", "arms confirmed by a close beyond the neck"),
+        ("gate_dist_near", "skipped: glued to EMA50_d (< min_dist_atr_d)"),
+        ("gate_dist_far", "skipped: too extended (> max_dist_atr_d)"),
+        ("cooldown_blocked", "skipped: post-stop cooldown"),
+        ("stop_rejected_tight", "skipped: structural stop too tight"),
+        ("stop_rejected_wide", "skipped: structural stop too wide"),
+        ("entries", "entries taken"),
+    ]
+    lines = ["[diag  ] rejection funnel:"]
+    widest = max((len(text) for _, text in gloss), default=10)
+    for key, text in gloss:
+        if key in counts:
+            lines.append(f"         {counts[key]:>7}  {text:<{widest}}  ({key})")
+    for key, value in counts.items():
+        if key not in {k for k, _ in gloss}:
+            lines.append(f"         {value:>7}  {key}")
+    return "\n".join(lines)
 
 
 def _render(rows: list[dict], symbols: list[str]) -> str:
@@ -595,10 +644,22 @@ def main(argv=None) -> int:
     parser.add_argument("--leverage", type=float, default=3.0)
     parser.add_argument("--confined", action="store_true", help="do not set SAFE_EXEC_ALLOW_NO_LANDLOCK")
     parser.add_argument("--dry-run", action="store_true", help="print the matrix and exit")
+    parser.add_argument(
+        "--diagnose", action="store_true",
+        help="run one variant per symbol with gate-level rejection counters "
+             "(implies diag=1 and, unless given, --variants baseline)",
+    )
     args = parser.parse_args(argv)
 
     preflight()
     variants = build_variants()
+    if args.diagnose:
+        # A quiet run is the default failure mode here, and it looks exactly
+        # like a losing one. Counters, not parameters, answer "why so few trades".
+        args.variants = args.variants or "baseline"
+        for item in variants:
+            item["params"]["diag"] = 1
+
     if args.list_variants:
         for item in variants:
             print(f"{item['id']:<16} {item['title']}")
@@ -646,6 +707,15 @@ def main(argv=None) -> int:
                 f"trades={int(metrics['closed_trades']):>4} fills={int(metrics['executions']):>4} "
                 f"({time.time() - started:.1f}s)"
             )
+            # Log lines arrive as "[info] [diag] bars=...". The hook fires every
+            # bar, so keep the last line: counters are cumulative.
+            diag_lines = [
+                line.split("[diag]", 1)[1]
+                for line in (result.get("logs") or [])
+                if isinstance(line, str) and "[diag]" in line
+            ]
+            if diag_lines:
+                print(_explain_diag(diag_lines[-1]))
 
     csv_path = out_dir / "delphi_local_results.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as fh:

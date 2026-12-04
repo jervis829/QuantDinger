@@ -102,6 +102,7 @@ that shipped inside the original class.
 # @param random_entry_prob float 0.02 Per-bar entry probability in random mode
 # @param random_seed int 7 Seed for the deterministic random control
 # @param trade_start str 2024-01-01 Signals are ignored before this UTC date (warm-up only)
+# @param diag int 0 range=0:1:1 Log gate-level rejection counters at the end (1 = on)
 
 # The instrument is a module constant because Strategy API V2 resolves the
 # universe at initialize() time, before parameters are readable. The local
@@ -117,6 +118,7 @@ HISTORY_BARS = 240          # >= 96H pullback window + 1
 WARMUP_BARS = 1400          # 55 daily candles of 24 bars plus slack
 DAY_MS = 86400000
 LUT_CAP = 32                # merged Chanlun candles kept
+DIAG_EVERY = 250            # bars between diagnostic lines
 
 
 def initialize(context):
@@ -157,6 +159,20 @@ def initialize(context):
         "cooldown_until": -1,
         "rng": 0,
         "diag": {
+            "bars": 0,
+            "warmup": 0,
+            "gate_no_trend": 0,
+            "gate_dist_near": 0,
+            "gate_dist_far": 0,
+            "fractals": 0,
+            "gate_impulse": 0,
+            "gate_sr_distance": 0,
+            "gate_pullback": 0,
+            "armed_long": 0,
+            "armed_short": 0,
+            "arm_expired": 0,
+            "arm_invalidated": 0,
+            "confirmed": 0,
             "entries": 0,
             "stop_rejected_wide": 0,
             "stop_rejected_tight": 0,
@@ -448,6 +464,7 @@ def _read_params(context):
         "random_entry_prob": float(get("random_entry_prob", 0.02)),
         "random_seed": int(get("random_seed", 7)),
         "trade_start": str(get("trade_start", "2024-01-01") or "2024-01-01"),
+        "diag": int(get("diag", 0)),
     }
 
 
@@ -468,6 +485,7 @@ def handle_data(context, data):
     if st["last_ts"] == ts:
         return
     st["last_ts"] = ts
+    st["diag"]["bars"] += 1
 
     # numpy views: converting 240 rows per bar through Python floats dominates
     # the runtime on multi-year 1H series
@@ -497,6 +515,7 @@ def handle_data(context, data):
     _roll_day(st, ts, high, low, close, p)
 
     if len(st["d_closes"]) < 55 or len(st["trs"]) < ATR_PERIOD_1H:
+        st["diag"]["warmup"] += 1
         return
 
     trade_start_ms = 1704067200000
@@ -508,6 +527,7 @@ def handle_data(context, data):
         except (TypeError, ValueError):
             trade_start_ms = 1704067200000
     if ts < trade_start_ms:
+        st["diag"]["warmup"] += 1
         return
 
     atr_d = _atr(st["d_trs"], ATR_PERIOD_D)
@@ -613,26 +633,41 @@ def handle_data(context, data):
     if st["arm_long"] is not None and (
         low < st["arm_long"]["f_lo"] or idx > st["arm_long"]["exp"] or not allow_long
     ):
+        if idx > st["arm_long"]["exp"]:
+            st["diag"]["arm_expired"] += 1
+        else:
+            st["diag"]["arm_invalidated"] += 1
         st["arm_long"] = None
     if st["arm_short"] is not None and (
         high > st["arm_short"]["f_hi"] or idx > st["arm_short"]["exp"] or not allow_short
     ):
+        if idx > st["arm_short"]["exp"]:
+            st["diag"]["arm_expired"] += 1
+        else:
+            st["diag"]["arm_invalidated"] += 1
         st["arm_short"] = None
 
     if not allow_long and not allow_short:
+        st["diag"]["gate_no_trend"] += 1
         return
 
     if p["enable_sr_fractal_entry"] and new_fractal is not None:
+        st["diag"]["fractals"] += 1
         ftype, f_hi, f_lo = new_fractal
         win_hi = highs[-97:-1]
         win_lo = lows[-97:-1]
         if len(win_hi) and len(win_lo):
             hi_96, lo_96 = max(win_hi), min(win_lo)
-            if allow_long and ftype == "BOT" and _impulse_allows(st, True, p):
-                levels = [ema20_d, ema50_d]
-                if st["bull_neck"] is not None:
-                    levels.append(st["bull_neck"])
-                hits = [lv for lv in levels if abs(f_lo - lv) <= p["sr_touch_atr"] * atr_1h]
+            if allow_long and ftype == "BOT":
+                impulse_ok = _impulse_allows(st, True, p)
+                if not impulse_ok:
+                    st["diag"]["gate_impulse"] += 1
+                    hits = []
+                else:
+                    levels = [ema20_d, ema50_d]
+                    if st["bull_neck"] is not None:
+                        levels.append(st["bull_neck"])
+                    hits = [lv for lv in levels if abs(f_lo - lv) <= p["sr_touch_atr"] * atr_1h]
                 if hits and (hi_96 - f_lo) >= p["min_pullback_atr"] * atr_1h:
                     st["arm_long"] = {
                         "f_hi": f_hi,
@@ -640,11 +675,21 @@ def handle_data(context, data):
                         "sup": min(min(hits), f_lo),
                         "exp": idx + int(p["fractal_arm_bars"]),
                     }
-            elif allow_short and ftype == "TOP" and _impulse_allows(st, False, p):
-                levels = [ema20_d, ema50_d]
-                if st["bear_neck"] is not None:
-                    levels.append(st["bear_neck"])
-                hits = [lv for lv in levels if abs(f_hi - lv) <= p["sr_touch_atr"] * atr_1h]
+                    st["diag"]["armed_long"] += 1
+                elif impulse_ok and hits:
+                    st["diag"]["gate_pullback"] += 1
+                elif impulse_ok:
+                    st["diag"]["gate_sr_distance"] += 1
+            elif allow_short and ftype == "TOP":
+                impulse_ok = _impulse_allows(st, False, p)
+                if not impulse_ok:
+                    st["diag"]["gate_impulse"] += 1
+                    hits = []
+                else:
+                    levels = [ema20_d, ema50_d]
+                    if st["bear_neck"] is not None:
+                        levels.append(st["bear_neck"])
+                    hits = [lv for lv in levels if abs(f_hi - lv) <= p["sr_touch_atr"] * atr_1h]
                 if hits and (f_hi - lo_96) >= p["min_pullback_atr"] * atr_1h:
                     st["arm_short"] = {
                         "f_hi": f_hi,
@@ -652,10 +697,19 @@ def handle_data(context, data):
                         "res": max(max(hits), f_hi),
                         "exp": idx + int(p["fractal_arm_bars"]),
                     }
+                    st["diag"]["armed_short"] += 1
+                elif impulse_ok and hits:
+                    st["diag"]["gate_pullback"] += 1
+                elif impulse_ok:
+                    st["diag"]["gate_sr_distance"] += 1
 
     dist_atr_d = abs(close - ema50_d) / atr_d
     eff_max = p["max_dist_atr_d"] if allow_long else p["short_max_dist_atr_d"]
-    if dist_atr_d <= p["min_dist_atr_d"] or dist_atr_d >= eff_max:
+    if dist_atr_d <= p["min_dist_atr_d"]:
+        st["diag"]["gate_dist_near"] += 1
+        return
+    if dist_atr_d >= eff_max:
+        st["diag"]["gate_dist_far"] += 1
         return
 
     if p["sizing_model"] == "risk":
@@ -686,6 +740,7 @@ def handle_data(context, data):
     if p["enable_sr_fractal_entry"]:
         arm = st["arm_long"]
         if allow_long and arm is not None and close > arm["f_hi"] and close > st["ema20_1h"] and close > closes[-2]:
+            st["diag"]["confirmed"] += 1
             raw_stop = arm["sup"] - p["sr_stop_n_atr"] * atr_1h
             stop_dist = _resolve_stop(st, close, raw_stop, atr_1h, True, p["stop_mode"],
                                       p["sr_min_stop_atr"], p["sr_max_stop_atr"])
@@ -700,6 +755,7 @@ def handle_data(context, data):
 
         arm = st["arm_short"]
         if allow_short and arm is not None and close < arm["f_lo"] and close < st["ema20_1h"] and close < closes[-2]:
+            st["diag"]["confirmed"] += 1
             raw_stop = arm["res"] + p["sr_stop_n_atr"] * atr_1h
             stop_dist = _resolve_stop(st, close, raw_stop, atr_1h, False, p["stop_mode"],
                                       p["sr_min_stop_atr"], p["sr_max_stop_atr"])
@@ -742,6 +798,28 @@ def handle_data(context, data):
             _enter(st, symbol, book, idx, close, atr_1h, stop_dist, frac, False,
                    "delphi_short_extended_tier" if dist_atr_d >= p["soft_dist_atr_d"] else "delphi_short_core_corridor")
             st["bear_used"] = True
+
+
+def after_trading_end(context, data):
+    """Say why the run was quiet, in numbers, when `diag` is on.
+
+    A strategy that fires four times in two years is indistinguishable from one
+    that is broken: the return column is the same kind of noise either way. The
+    counters below say which gate was responsible, so the next change is a
+    measurement rather than a guess.
+
+    This hook runs at the end of *every* bar, not once per backtest, so it emits
+    a cumulative line every DIAG_EVERY bars: the last line is the funnel, the
+    intermediate ones show it filling. Off by default, and it costs one modulo
+    per bar when on.
+    """
+    p = _read_params(context)
+    if not p["diag"]:
+        return
+    diag = g.st["diag"]
+    if diag["bars"] == 0 or diag["bars"] % DIAG_EVERY:
+        return
+    log.info("[diag] " + " ".join("%s=%d" % (key, diag[key]) for key in diag.keys()))
 
 
 def _year_start_ms(year):

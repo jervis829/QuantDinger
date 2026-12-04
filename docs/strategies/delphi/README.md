@@ -72,6 +72,33 @@ QD_STRATEGY_RUNTIME_WORKER=1 SAFE_EXEC_ALLOW_NO_LANDLOCK=1 python3 - <<'EOF'
 EOF
 ```
 
+### 交易太少,先看漏斗
+
+一笔都不成交和"策略失效"看起来一模一样,收益列都是噪声。所以 `diag` 参数会
+在回测里统计每一个拒绝原因,`--diagnose` 打开它并打印漏斗:
+
+```bash
+python3 docs/strategies/delphi/run_local_backtest.py --diagnose --symbols BTC
+```
+
+```
+[diag  ] rejection funnel:
+           20000  1H bars processed                                  (bars)
+            1743  skipped: warm-up / before trade_start              (warmup)
+            1368  skipped: daily trend not established               (gate_no_trend)
+            1714  fractals found                                     (fractals)
+             771  fractals rejected: impulse already used            (gate_impulse)
+              66  fractals rejected: extreme not near EMA20/50/neck  (gate_sr_distance)
+            5916  skipped: too extended (> max_dist_atr_d)           (gate_dist_far)
+               3  entries taken                                      (entries)
+```
+
+读法:**先看哪一列最大**。`gate_dist_far` 最大说明是"离 EMA50 太远"这条硬否决
+在卡;`gate_impulse` 最大说明脉冲复用规则太紧;`fractals` 很小说明分型本身
+就稀有。改参数之前先确认卡在哪一层,否则会同时动十个旋钮。
+
+计数器是累计值,每 250 根 K 线输出一行,最后一行才是全量结果。
+
 ### 报错怎么办
 
 **`ModuleNotFoundError: No module named 'flask_cors'`** —— 以前会在这里挂掉，现在不会了。
@@ -260,6 +287,9 @@ python3 -m pytest tests/test_delphi_v5_qd_strategy.py -q  # 7 个：移植版，
 F3、F4（含端到端：止损后 `_cooldown_until` 生效）、F5（去重/失效/超时）、
 F6（上限与 risk 预算两种约束的定量结果）、F8（确定性）、v6 的波动率缩放与
 热预算上限、以及消融矩阵本身的完整性（变体不得给模型发未知参数）。
+
+`--diagnose` 的漏斗也在测试里:`diag=1` 必须真的产出计数器,且拒绝原因之和
+大于零 —— 一个只报零的漏斗和没有漏斗一样。
 
 `test_delphi_v5_qd_strategy.py` 跑的是真引擎：断言**成交笔数 > 0**（防"静默平线"）、
 随机对照可复现、两个引擎都能被选中、v6 定仓不爆仓、以及每个审计开关都真的改变了

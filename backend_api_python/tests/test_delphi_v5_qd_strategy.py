@@ -172,3 +172,37 @@ def test_cooldown_and_gate_variants_differ_from_the_baseline(source, frame):
         no_cool["totalExecutions"],
         float(no_cool["finalEquity"]),
     )
+
+def test_diagnostic_counters_explain_a_quiet_run(source, frame):
+    """`diag` must count rejections, not just trades.
+
+    The whole point of the counters is that "4 trades in 2.7 years" is
+    indistinguishable from a broken strategy. If the funnel does not add up --
+    bars seen, gates hit, entries taken -- the numbers are decoration.
+    """
+    result = _run(source, frame, _params(diag=1))
+
+    lines = [line for line in result.get("logs") or [] if "[diag]" in line]
+    assert lines, "diag=1 produced no counters"
+
+    payload = lines[-1].split("[diag]", 1)[1]
+    counters = {}
+    for token in payload.split():
+        key, _, value = token.partition("=")
+        counters[key] = int(value)
+
+    assert counters["bars"] > 500
+    assert counters["warmup"] > 0                       # the fixture starts cold
+    assert counters["fractals"] > 0
+    assert counters["entries"] >= 1                     # the fixture does trade
+    # Something must be rejecting candidates, or the funnel cannot be read. This
+    # fixture is a steady uptrend, so the *trend* gate is legitimately silent;
+    # the impulse and distance gates are what it exercises.
+    rejections = sum(
+        counters[key] for key in (
+            "gate_no_trend", "gate_dist_near", "gate_dist_far",
+            "gate_impulse", "gate_sr_distance", "gate_pullback",
+        )
+    )
+    assert rejections > 0
+    assert counters["gate_impulse"] > 0
