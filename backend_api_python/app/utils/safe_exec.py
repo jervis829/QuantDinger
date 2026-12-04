@@ -22,12 +22,40 @@ logger = get_logger(__name__)
 # for it explicitly and gets a warning on every worker start.
 ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
 
+# The second ceiling a platform can fail to provide. Discovery runs untrusted
+# ``initialize`` code and refuses to start unless the worker's address space is
+# capped, so a kernel that cannot cap it (macOS accepts RLIMIT_AS and ignores
+# it) needs the same explicit opt-out as Landlock.
+ALLOW_NO_MEMORY_LIMIT_ENV = "SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT"
+
 
 def allow_no_landlock() -> bool:
     """Return whether the operator opted into running without Landlock."""
     return str(os.environ.get(ALLOW_NO_LANDLOCK_ENV, "")).strip().lower() in {
         "1", "true", "yes", "on",
     }
+
+
+def allow_no_memory_limit() -> bool:
+    """Return whether the operator accepted a sandbox without a memory ceiling."""
+    return str(os.environ.get(ALLOW_NO_MEMORY_LIMIT_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def memory_limit_mode() -> str:
+    """How a sandbox worker's memory is capped on this platform.
+
+    ``rlimit-as``  - the worker caps itself before importing third-party code.
+    ``parent-job`` - Windows: the parent process owns a Job object.
+    ``unenforced`` - neither. Strategy discovery fails closed here unless
+                     ``SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT`` is set.
+    """
+    if sys.platform == "win32":
+        return "parent-job"
+    if sys.platform.startswith("linux"):
+        return "rlimit-as"
+    return "unenforced"
 
 
 def landlock_abi() -> Optional[int]:
@@ -65,6 +93,8 @@ def sandbox_isolation_status() -> Dict[str, Any]:
         "landlock_abi": abi,
         "filesystem_confinement": confined,
         "allow_no_landlock": allowed,
+        "memory_limit": memory_limit_mode(),
+        "allow_no_memory_limit": allow_no_memory_limit(),
         "mode": (
             "landlock+seccomp" if confined
             else "seccomp-only" if allowed
@@ -101,6 +131,7 @@ def _sandbox_worker_env() -> Dict[str, str]:
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         ALLOW_NO_LANDLOCK_ENV: "1" if allowed else "0",
+        ALLOW_NO_MEMORY_LIMIT_ENV: "1" if allow_no_memory_limit() else "0",
     }
 
 
@@ -1012,7 +1043,8 @@ def safe_discover_strategy_isolated(
             "code": str(code or ""),
             "timeout": float(timeout),
             "max_memory_mb": int(max_memory_mb),
-            "parent_memory_limit": sys.platform == "win32",
+            "parent_memory_limit": memory_limit_mode() == "parent-job",
+            "allow_no_memory_limit": allow_no_memory_limit(),
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
         return {

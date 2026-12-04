@@ -407,6 +407,17 @@ def _prepare_runtime(confined: bool) -> None:
             "[env   ] SAFE_EXEC_ALLOW_NO_LANDLOCK=1: strategy code runs without filesystem\n"
             "         confinement. Fine on a machine you control; use --confined on Linux."
         )
+        if sys.platform == "darwin":
+            # Discovery refuses to run untrusted initialize() code without a
+            # memory ceiling. macOS keeps RLIMIT_AS in the resource module but
+            # does not honour it for mmap allocations, so there is no ceiling to
+            # apply and the worker fails closed. Same bargain as Landlock above.
+            os.environ.setdefault("SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT", "1")
+            print(
+                "[env   ] SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT=1: macOS cannot cap the sandbox's\n"
+                "         address space, so a runaway allocation can exhaust this machine.\n"
+                "         Accepted for a single-user laptop; never do this on a shared host."
+            )
     bootstrap_app()
 
 

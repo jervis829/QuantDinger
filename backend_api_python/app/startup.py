@@ -211,7 +211,11 @@ def _log_sandbox_isolation() -> None:
     deliberately downgraded sandbox indistinguishable from a misconfigured one.
     """
     try:
-        from app.utils.safe_exec import ALLOW_NO_LANDLOCK_ENV, sandbox_isolation_status
+        from app.utils.safe_exec import (
+            ALLOW_NO_LANDLOCK_ENV,
+            ALLOW_NO_MEMORY_LIMIT_ENV,
+            sandbox_isolation_status,
+        )
 
         status = sandbox_isolation_status()
     except Exception as exc:  # pragma: no cover - never block boot
@@ -236,6 +240,22 @@ def _log_sandbox_isolation() -> None:
             "CONFIG_SECURITY_LANDLOCK (Ubuntu 22.04+, Debian 12+); Docker Desktop for "
             "macOS has none. See docs/architecture/SANDBOX_ISOLATION.md.",
         )
+    if status.get("memory_limit") == "unenforced":
+        if status.get("allow_no_memory_limit"):
+            logger.warning(
+                "Sandbox memory: unenforced. %s is set, so strategy discovery runs "
+                "bounded only by wall clock and output size -- a runaway allocation "
+                "can take the whole host down. Never share this instance.",
+                ALLOW_NO_MEMORY_LIMIT_ENV,
+            )
+        else:
+            logger.error(
+                "Sandbox memory: unenforced on %s (RLIMIT_AS is not honoured for "
+                "mmap allocations). Strategy discovery fails closed here; set %s=1 "
+                "to accept a wall-clock-only sandbox on a machine you control.",
+                status["platform"],
+                ALLOW_NO_MEMORY_LIMIT_ENV,
+            )
 
 
 def run_startup_hooks(app: Flask) -> None:

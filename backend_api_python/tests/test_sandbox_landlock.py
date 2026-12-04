@@ -14,6 +14,12 @@ from pathlib import Path
 
 import pytest
 
+# app/utils/http.py shadows the stdlib once that directory is on sys.path,
+# and requests imports http.client on the way to anything network-shaped.
+# Cache the real modules first, then add the path.
+import http  # noqa: F401,E402
+import http.client  # noqa: F401,E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app" / "utils"))
 
 import safe_exec  # noqa: E402
