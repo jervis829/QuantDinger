@@ -21,6 +21,7 @@
 | `delphi_v5_1_fixed.py` | QuantPlatform SDK 原版修复（给那套平台用） | 作为 `code` 上传 |
 | `delphi_v6_vol_target.py` | QuantPlatform SDK 上的波动率目标重构版 | 同上 |
 | `run_ablation.py` | 对着 QuantPlatform API 跑同一套消融 | `--dry-run` 先看计划 |
+| `requirements-local.txt` | 本地 runner 只需要的三个包（numpy/pandas/requests），**不要**装整个后端依赖 | `pip install -r ...` |
 | `tests/test_delphi_v5_qd_strategy.py` | 移植版 7 个测试（真的会成交，不是空曲线） | `pytest tests/test_delphi_v5_qd_strategy.py` |
 | `tests/test_delphi_v5_1_logic.py` | 原版 29 个测试（桩 SDK，逐项验证 8 个修复） | `pytest tests/test_delphi_v5_1_logic.py` |
 
@@ -70,6 +71,29 @@ QD_STRATEGY_RUNTIME_WORKER=1 SAFE_EXEC_ALLOW_NO_LANDLOCK=1 python3 - <<'EOF'
 ...
 EOF
 ```
+
+### 报错怎么办
+
+**`ModuleNotFoundError: No module named 'flask_cors'`** —— 以前会在这里挂掉，现在不会了。
+`app/__init__.py` 会建整个 Flask 应用（CORS、蓝图、配置），而跑回测只需要
+numpy + pandas。runner 现在会先试真正的 `app`，失败就注册一个空的包占位
+（`__path__` 指向 `app/`），子模块照常导入，Flask 根本不建。你会看到一行
+
+```
+[env   ] app/__init__.py is not importable here (ModuleNotFoundError: ...).
+         Using a bare package stub: data loading and the v2 engine work,
+```
+
+这是**正常**的，不是降级运行：数据加载和引擎都是真代码，只是跳过了 Web 层。
+
+其它常见报错：
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `missing python packages: numpy, pandas` | 系统 python 没装科学计算包 | `python3 -m venv .venv-backtest && .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt` |
+| `repo data client unavailable` → `could not download` | 网络到不了币安（公司网/代理/TLS 拦截） | 挂代理，或手动放 CSV 到 `data/BTCUSDT_1h.csv` |
+| `no candles returned` | 该标的没有永续合约 | 换 `--exchange`，或改用现货符号 |
+| 回测 0 笔成交、曲线是平的 | 环境变量没生效，或区间太短没完成预热（1400 根 1H） | 见上一节；确认 `QD_STRATEGY_RUNTIME_WORKER=1` |
 
 ### 移植版与原版的差异（引用数字前必读）
 

@@ -49,6 +49,7 @@ import json
 import os
 import sys
 import time
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -161,6 +162,68 @@ def build_variants() -> list[dict]:
     ]
 
 
+# ---------------------------------------------------------------- bootstrap
+_APP_READY = False
+
+
+def bootstrap_app() -> None:
+    """Make ``import app.<anything>`` work without building the Flask app.
+
+    ``backend_api_python/app/__init__.py`` creates the Flask application: CORS,
+    blueprints, config, the lot. None of that is needed to read candles or to
+    run the v2 engine, and on a plain source checkout it fails outright with
+    ``ModuleNotFoundError: No module named 'flask_cors'`` -- which is a very
+    confusing way for a backtest to die, since the actual dependency
+    (numpy/pandas) is installed.
+
+    So: put the backend on ``sys.path`` and, if the real package will not
+    import, register a namespace-style stub whose ``__path__`` points at
+    ``app/``. Submodules then import normally and nothing else changes.
+    """
+    global _APP_READY
+    if _APP_READY:
+        return
+    backend = str(BACKEND)
+    if backend not in sys.path:
+        sys.path.insert(0, backend)
+    try:
+        import app  # noqa: F401
+    except Exception as exc:  # Flask deps missing, bad config, whatever
+        for name in [key for key in sys.modules if key == "app" or key.startswith("app.")]:
+            del sys.modules[name]
+        stub = types.ModuleType("app")
+        stub.__path__ = [str(BACKEND / "app")]
+        stub.__package__ = "app"
+        sys.modules["app"] = stub
+        print(
+            f"[env   ] app/__init__.py is not importable here ({type(exc).__name__}: {exc}).\n"
+            "         Using a bare package stub: data loading and the v2 engine work,\n"
+            "         the Flask app is simply not built. This is expected outside the\n"
+            "         backend container."
+        )
+    _APP_READY = True
+
+
+def preflight() -> None:
+    """Fail once, clearly, if the two packages this runner needs are missing."""
+    missing = []
+    for name in ("numpy", "pandas"):
+        try:
+            __import__(name)
+        except ImportError:
+            missing.append(name)
+    if not missing:
+        return
+    raise SystemExit(
+        "missing python packages: " + ", ".join(missing) + "\n\n"
+        "This runner needs only numpy + pandas -- no Flask, no database, no\n"
+        "backend container. Install them into a throwaway environment:\n\n"
+        "  python3 -m venv .venv-backtest\n"
+        "  .venv-backtest/bin/pip install -r docs/strategies/delphi/requirements-local.txt\n"
+        "  .venv-backtest/bin/python docs/strategies/delphi/run_local_backtest.py --list-variants\n"
+    )
+
+
 # --------------------------------------------------------------------- data
 def _frame_path(data_dir: Path, base: str, frequency: str = "1h") -> Path:
     return data_dir / f"{base}{QUOTE}_{frequency}.csv"
@@ -199,19 +262,15 @@ def load_frame(data_dir: Path, base: str, *, fetch: bool, start: str, end: str, 
     return frame.sort_index()
 
 
-def _download(base: str, start: str, end: str, exchange: str):
-    import pandas as pd
-
-    sys.path.insert(0, str(BACKEND))
+def _fetch_native(base: str, start_ms: int, end_ms: int, exchange: str) -> list[list]:
+    """Repo client: handles every supported exchange, honours rate limits."""
     from app.data_sources.native_crypto import create_native_crypto_client
 
     client = create_native_crypto_client(exchange, "swap")
-    start_ms = int(pd.Timestamp(start).timestamp() * 1000)
-    end_ms = int(pd.Timestamp(end).timestamp() * 1000)
     pair = f"{base}/{QUOTE}"
+    page = client.ohlcv_page_limit(historical=True)
     rows: list[list] = []
     cursor = start_ms
-    page = client.ohlcv_page_limit(historical=True)
     while cursor < end_ms:
         batch = client.fetch_ohlcv(pair, "1h", since=cursor, limit=page, until=end_ms)
         if not batch:
@@ -224,8 +283,91 @@ def _download(base: str, start: str, end: str, exchange: str):
         if len(rows) % (page * 5) < page:
             print(f"[fetch ] {base}: {len(rows)} bars ...")
         time.sleep(0.12)  # stay well inside the public rate limit
+    return rows
+
+
+def _fetch_binance_stdlib(base: str, start_ms: int, end_ms: int) -> list[list]:
+    """Binance public REST, straight from the standard library.
+
+    Fallback for when the repo's data client cannot be imported. USDT-M futures
+    first (that is what ``@swap`` means), spot second for symbols with no
+    perpetual. No key, no dependency beyond urllib.
+    """
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    symbol = f"{base}{QUOTE}"
+    endpoints = (
+        ("https://fapi.binance.com/fapi/v1/klines", "USDT-M futures"),
+        ("https://api.binance.com/api/v3/klines", "spot"),
+    )
+    problem = "no endpoint answered"
+    for url, label in endpoints:
+        rows: list[list] = []
+        cursor = start_ms
+        while cursor < end_ms:
+            query = f"{url}?symbol={symbol}&interval=1h&startTime={cursor}&endTime={end_ms}&limit=1000"
+            request = urllib.request.Request(query, headers={"User-Agent": "quantdinger-backtest/1.0"})
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    batch = _json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                problem = f"{label}: HTTP {exc.code} {exc.reason}"
+                rows = []
+                break
+            except Exception as exc:
+                problem = f"{label}: {type(exc).__name__}: {exc}"
+                rows = []
+                break
+            if not batch:
+                problem = f"{label}: empty response for {symbol}"
+                break
+            rows.extend(
+                [int(item[0]), float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])]
+                for item in batch
+            )
+            cursor = int(batch[-1][0]) + 3_600_000
+            print(f"[fetch ] {base}: {len(rows)} bars ({label}) ...")
+            time.sleep(0.15)
+        if rows:
+            return rows
+    raise SystemExit(
+        f"could not download {symbol} 1h candles: {problem}\n"
+        f"Check the network / the symbol, or drop a CSV at "
+        f"{_frame_path(Path('data'), base)} (columns timestamp,open,high,low,close,volume)."
+    )
+
+
+def _download(base: str, start: str, end: str, exchange: str):
+    import pandas as pd
+
+    start_ms = int(pd.Timestamp(start).timestamp() * 1000)
+    end_ms = int(pd.Timestamp(end).timestamp() * 1000)
+
+    bootstrap_app()
+    rows: list[list] = []
+    try:
+        rows = _fetch_native(base, start_ms, end_ms, exchange)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"[fetch ] repo data client unavailable ({type(exc).__name__}: {exc})")
+        if exchange != "binance":
+            raise SystemExit(
+                f"could not load {base}/{QUOTE} from {exchange}: {exc}\n"
+                f"Only the Binance path has a dependency-free fallback; pass --exchange binance,\n"
+                f"or drop a CSV at {_frame_path(Path('data'), base)}."
+            ) from exc
+
     if not rows:
-        raise SystemExit(f"no candles returned for {pair} on {exchange}")
+        if exchange != "binance":
+            raise SystemExit(f"no candles returned for {base}/{QUOTE} on {exchange}")
+        print("[fetch ] falling back to Binance public REST (stdlib only)")
+        rows = _fetch_binance_stdlib(base, start_ms, end_ms)
+
+    if not rows:
+        raise SystemExit(f"no candles returned for {base}/{QUOTE} on {exchange}")
     return pd.DataFrame(
         [{"timestamp": int(r[0]), "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]} for r in rows]
     )
@@ -240,7 +382,7 @@ def _prepare_runtime(confined: bool) -> None:
             "[env   ] SAFE_EXEC_ALLOW_NO_LANDLOCK=1: strategy code runs without filesystem\n"
             "         confinement. Fine on a machine you control; use --confined on Linux."
         )
-    sys.path.insert(0, str(BACKEND))
+    bootstrap_app()
 
 
 def _code_for(instrument: str) -> str:
@@ -387,6 +529,7 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print the matrix and exit")
     args = parser.parse_args(argv)
 
+    preflight()
     variants = build_variants()
     if args.list_variants:
         for item in variants:
