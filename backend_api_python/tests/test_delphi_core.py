@@ -127,3 +127,58 @@ def test_code_for_swaps_the_instrument(runner):
 
     assert 'INSTRUMENT = "Crypto:ETH/USDT@swap"' in code
     assert 'INSTRUMENT = "Crypto:BTC/USDT@swap"' not in code
+
+
+def test_needs_order_enters_and_exits_exactly_once(core):
+    """`order_target_percent(symbol, 0)` on a flat bar is not free.
+
+    The first version returned True whenever the target was flat, held or not,
+    so a run that changed its mind 23 times sent about 2500 orders -- one per
+    flat bar -- and paid commission on each.
+    """
+    f = core._needs_order
+    assert f(0.0, 0.0, 0.0, 0.25, 1.0, 999999, 24) is False   # flat, stay flat
+    assert f(0.6, 0.0, 0.0, 0.25, 1.0, 999999, 24) is True    # flat, want exposure
+    assert f(0.0, 0.6, 0.6, 0.25, 1.0, 999999, 24) is True    # holding, want flat
+
+
+def test_needs_order_forces_a_fix_when_the_book_is_wrong(core):
+    f = core._needs_order
+    # sign flipped: long book, short target
+    assert f(-0.5, 0.6, 0.6, 0.25, 1.0, 0, 24) is True
+    # drift through the cap, regardless of the band or the schedule
+    assert f(0.9, 1.6, 0.9, 0.25, 1.0, 0, 24) is True
+
+
+def test_needs_order_waits_for_the_schedule(core):
+    f = core._needs_order
+    # drift is worth acting on, but too soon after the last order
+    assert f(0.9, 0.5, 0.5, 0.25, 1.0, 3, 24) is False
+    assert f(0.9, 0.5, 0.5, 0.25, 1.0, 25, 24) is True
+    # within the band: not worth the commission, scheduled or not
+    assert f(0.9, 0.8, 0.8, 0.25, 1.0, 999, 24) is False
+
+
+def test_the_cap_holds_when_the_order_is_expressed_in_quantity(core):
+    """Sizing must not go through a helper that multiplies by leverage.
+
+    ``order_target_percent(0.33)`` buys 0.99x equity at 3x leverage, because the
+    contract defines percent as buying power. The first run of this strategy
+    averaged 1.62x under a 1.00 cap for exactly that reason. The margin that
+    matters is the quantity, so the source must compute one -- and must not call
+    the percent helper anywhere.
+    """
+    import ast
+
+    source = (DELPHI / "delphi_v7_core.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    calls = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+
+    assert "order_target" in calls
+    assert "order_target_percent" not in calls
+    assert "order_target_value" not in calls
+    assert "order_target(symbol, target * equity / close" in source

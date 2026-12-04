@@ -66,7 +66,8 @@ order_target_percent. See run_core_backtest.py for the local runner.
 # @param core_slope_lookback_d int 4 Days the EMA50 slope is measured over
 # @param core_trail_atr_d float 6.0 Chandelier distance in daily ATRs
 # @param core_cooldown_bars int 72 Bars to stay flat after a trail exit
-# @param core_rebalance_band float 0.12 Only re-target when the change exceeds this
+# @param core_rebalance_band float 0.25 Re-target only when drift exceeds this many equity units
+# @param core_rebalance_gap_bars int 24 Bars between drift-driven rebalances
 # @param core_enable_short int 1 range=0:1:1 Trade the mirrored down regime
 # @param core_min_day_bars int 18 Drop a UTC day with fewer 1H bars than this
 # @param trade_start str 2019-01-01 Signals are ignored before this UTC date (warm-up only)
@@ -107,6 +108,8 @@ def initialize(context):
         "day_key": None,
         "day": [],
         "target": 0.0,
+        "last_order_idx": -999999,
+        "idx": 0,
         "side": "",
         "extreme": 0.0,       # highest close while long, lowest while short
         "cooldown": 0,
@@ -121,6 +124,8 @@ def initialize(context):
             "entries": 0,
             "exits": 0,
             "orders": 0,
+            "cap_breach": 0,
+            "no_equity": 0,
             "days_dropped": 0,
         },
     }
@@ -137,7 +142,8 @@ def _read_params(context):
         "core_slope_lookback_d": int(get("core_slope_lookback_d", 4)),
         "core_trail_atr_d": float(get("core_trail_atr_d", 6.0)),
         "core_cooldown_bars": int(get("core_cooldown_bars", 72)),
-        "core_rebalance_band": float(get("core_rebalance_band", 0.12)),
+        "core_rebalance_band": float(get("core_rebalance_band", 0.25)),
+        "core_rebalance_gap_bars": int(get("core_rebalance_gap_bars", 24)),
         "core_enable_short": int(get("core_enable_short", 1)),
         "core_min_day_bars": int(get("core_min_day_bars", 18)),
         "trade_start": str(get("trade_start", "2019-01-01") or "2019-01-01"),
@@ -222,6 +228,76 @@ def _target_frac(st, sigma, p, want_long, want_short):
     return frac if want_long else -frac
 
 
+def _equity(context):
+    """Account equity, or 0.0 when the runtime does not expose it.
+
+    Sizing is expressed in percent of equity, but the *question the band asks*
+    -- "has this position drifted far from its target" -- can only be answered
+    against the position as it stands now, which means equity. Without it the
+    band compares two targets and never notices that a winning position has
+    doubled itself, or, far worse, that a losing one has.
+    """
+    # No getattr here: the V2 contract validates every global call name
+    # against an allowlist, and getattr is not on it. Plain attribute access
+    # inside a try is both allowed and clearer about what can be missing.
+    try:
+        portfolio = context.portfolio
+        return float(portfolio.total_value or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _actual_frac(context, symbol, close):
+    """Current gross exposure as a fraction of equity, 0.0 when unknown."""
+    equity = _equity(context)
+    if equity <= 0 or close <= 0:
+        return 0.0
+    try:
+        amount = float(get_position(symbol).amount or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return amount * close / equity
+
+
+def _needs_order(target, actual, last_target, band, max_gross, bars_since, min_gap):
+    """Decide whether to send an order, using exposure rather than intent.
+
+    Three bugs lived in earlier versions of this one function, all silent:
+
+    1.  It compared the new target against the *previous target*, so the book
+        was never re-based. A 1.0x position that lost 40% of equity became a
+        1.7x position, the target was still "1.0", nothing was sent, and the
+        drift compounded -- the eight-symbol run averaged 1.62x under a cap of
+        1.00 and reached -87% on BTC. A cap the book can drift through is not a
+        cap.
+    2.  It returned True whenever the target was flat, whether or not anything
+        was held, so every flat bar sent ``order_target_percent(0)``: 2487
+        "trades" and 5074 fills for a run that changed its mind a few dozen
+        times, plus commission on every one of them.
+    3.  It re-checked drift on every bar. A volatility target moves a little
+        every bar; rebalancing it bar-by-bar is a fee pump, not risk control.
+
+    So: exit when holding and flat is wanted; enter when flat and exposure is
+    wanted; force a fix on a sign flip or a cap breach; otherwise only on a
+    schedule and only when the drift is worth the commission.
+    """
+    flat_now = abs(actual) < 1e-6
+    want_flat = target == 0.0
+    if want_flat:
+        return not flat_now
+    if flat_now:
+        return True
+    if last_target == 0.0 or (target > 0) != (actual > 0):
+        return True
+    if abs(actual) > max_gross * 1.02:
+        return True
+    if bars_since < min_gap:
+        return False
+    if abs(target - actual) >= band:
+        return True
+    return abs(target - last_target) >= band
+
+
 def _year_start_ms(year):
     """Epoch ms of 00:00 UTC on Jan 1 of ``year`` (leap-year aware)."""
     days = 0
@@ -244,6 +320,7 @@ def handle_data(context, data):
         return
     st["last_ts"] = ts
     st["diag"]["bars"] += 1
+    st["idx"] = st["idx"] + 1
 
     highs = bars["high"].to_numpy(dtype=float, copy=False)
     lows = bars["low"].to_numpy(dtype=float, copy=False)
@@ -334,13 +411,22 @@ def handle_data(context, data):
     sigma = _realised_vol(st["d_closes"], p["core_vol_lookback_d"])
     target = _target_frac(st, sigma, p, want_long, want_short)
 
-    # A regime flip must not be held back by the rebalance band, and flat must
-    # always be reached, so only genuinely similar targets are skipped.
-    if target != 0.0 and st["target"] != 0.0 and (target > 0) == (st["target"] > 0):
-        if abs(target - st["target"]) < p["core_rebalance_band"]:
-            return
-    elif target == 0.0 and st["target"] == 0.0:
+    actual = _actual_frac(context, symbol, close)
+    if actual == 0.0 and target != 0.0:
+        st["diag"]["no_equity"] += 1
+    if actual != 0.0 and abs(actual) > p["core_max_gross"] * 1.02:
+        st["diag"]["cap_breach"] += 1
+    if not _needs_order(
+        target,
+        actual,
+        st["target"],
+        p["core_rebalance_band"],
+        p["core_max_gross"],
+        st["idx"] - st["last_order_idx"],
+        p["core_rebalance_gap_bars"],
+    ):
         return
+    st["last_order_idx"] = st["idx"]
 
     reason = "core_flat"
     if target > 0:
@@ -348,13 +434,24 @@ def handle_data(context, data):
     elif target < 0:
         reason = "core_short"
 
+    equity = _equity(context)
+    if equity <= 0:
+        return
+
     st["diag"]["orders"] += 1
     if target != 0.0 and st["target"] == 0.0:
         st["diag"]["entries"] += 1
     elif target == 0.0 and st["target"] != 0.0:
         st["diag"]["exits"] += 1
 
-    order_target_percent(symbol, target, reason=reason)
+    # order_target_percent multiplies by the platform leverage: with
+    # allow_leverage(3), a "0.33" order buys 0.99x equity, not 0.33x. That is
+    # the contract's definition (percent of buying power), and it is how the
+    # first eight-symbol run ended up at 1.62x average exposure under a cap of
+    # 1.00 while telling itself it was at 0.5x. A target quantity has no such
+    # multiplier, so the position is exactly what the sizing formula asked for
+    # whatever leverage the runner is configured with.
+    order_target(symbol, target * equity / close, reason=reason)
     st["target"] = target
     if target > 0:
         if st["side"] != "long":
