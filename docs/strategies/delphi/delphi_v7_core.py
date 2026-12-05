@@ -71,6 +71,7 @@ order_target_percent. See run_core_backtest.py for the local runner.
 # @param core_macd_slow int 26 MACD slow EMA period
 # @param core_macd_signal int 9 MACD signal EMA period
 # @param core_trail_atr_d float 6.0 Chandelier distance in daily ATRs
+# @param core_hard_stop_atr_d float 0.0 Fixed stop from the entry in daily ATRs (0 = off, does not ratchet)
 # @param core_cooldown_bars int 72 Bars to stay flat after a trail exit
 # @param core_rebalance_band float 0.25 Re-target only when drift exceeds this many equity units
 # @param core_rebalance_gap_bars int 24 Bars between drift-driven rebalances
@@ -123,6 +124,7 @@ def initialize(context):
         "idx": 0,
         "side": "",
         "extreme": 0.0,       # highest close while long, lowest while short
+        "entry_px": 0.0,      # close when the position was opened, for the fixed stop
         "cooldown": 0,
         "diag": {
             "bars": 0,
@@ -131,6 +133,7 @@ def initialize(context):
             "regime_down": 0,
             "regime_flat": 0,
             "trail_exit": 0,
+            "hard_stop_exit": 0,
             "cooldown_blocked": 0,
             "entries": 0,
             "exits": 0,
@@ -163,6 +166,7 @@ def _read_params(context):
         "core_macd_slow_alpha": 2.0 / (max(2, int(get("core_macd_slow", 26))) + 1.0),
         "core_macd_signal_alpha": 2.0 / (max(2, int(get("core_macd_signal", 9))) + 1.0),
         "core_trail_atr_d": float(get("core_trail_atr_d", 6.0)),
+        "core_hard_stop_atr_d": float(get("core_hard_stop_atr_d", 0.0)),
         "core_cooldown_bars": int(get("core_cooldown_bars", 72)),
         "core_rebalance_band": float(get("core_rebalance_band", 0.25)),
         "core_rebalance_gap_bars": int(get("core_rebalance_gap_bars", 24)),
@@ -342,6 +346,35 @@ def _year_start_ms(year):
     return days * DAY_MS
 
 
+def _hard_stop_breached(side, close, entry_px, atr_d, p):
+    """Whether the fixed stop from the entry has been hit.
+
+    This is the stop a risk budget is expressed against: it is set once, at the
+    entry, and it never ratchets. The chandelier cannot play this role -- it
+    only ever moves in the trade's favour, so it cannot define a fixed distance
+    to size against.
+
+    Off at 0.0, which keeps every recorded run reproducible.
+    """
+    hard = p["core_hard_stop_atr_d"]
+    if hard <= 0.0 or entry_px <= 0.0:
+        return False
+    if side == "long":
+        return close < entry_px - hard * atr_d
+    if side == "short":
+        return close > entry_px + hard * atr_d
+    return False
+
+
+def _exit_to_cash(st, p):
+    """The three-line exit every stop shares: flat, cooled down, extreme reset."""
+    st["diag"]["exits"] += 1
+    st["cooldown"] = p["core_cooldown_bars"]
+    st["side"] = ""
+    st["extreme"] = 0.0
+    st["entry_px"] = 0.0
+
+
 # ------------------------------------------------------------------ the engine
 def handle_data(context, data):
     p = _read_params(context)
@@ -433,25 +466,32 @@ def handle_data(context, data):
     if st["side"] == "long":
         if close > st["extreme"]:
             st["extreme"] = close
-        stop = st["extreme"] - p["core_trail_atr_d"] * atr_d
-        if close < stop:
-            st["diag"]["trail_exit"] += 1
-            st["diag"]["exits"] += 1
-            st["cooldown"] = p["core_cooldown_bars"]
-            st["side"] = ""
-            st["extreme"] = 0.0
+        if _hard_stop_breached("long", close, st["entry_px"], atr_d, p):
+            # The fixed stop is checked before the trail: when both would fire
+            # on the same bar only the counter changes, and "the tight stop did
+            # it" is the reading that matches what the position was sized for.
+            st["diag"]["hard_stop_exit"] += 1
+            _exit_to_cash(st, p)
             want_long = False
+        else:
+            stop = st["extreme"] - p["core_trail_atr_d"] * atr_d
+            if close < stop:
+                st["diag"]["trail_exit"] += 1
+                _exit_to_cash(st, p)
+                want_long = False
     elif st["side"] == "short":
         if st["extreme"] == 0.0 or close < st["extreme"]:
             st["extreme"] = close
-        stop = st["extreme"] + p["core_trail_atr_d"] * atr_d
-        if close > stop:
-            st["diag"]["trail_exit"] += 1
-            st["diag"]["exits"] += 1
-            st["cooldown"] = p["core_cooldown_bars"]
-            st["side"] = ""
-            st["extreme"] = 0.0
+        if _hard_stop_breached("short", close, st["entry_px"], atr_d, p):
+            st["diag"]["hard_stop_exit"] += 1
+            _exit_to_cash(st, p)
             want_short = False
+        else:
+            stop = st["extreme"] + p["core_trail_atr_d"] * atr_d
+            if close > stop:
+                st["diag"]["trail_exit"] += 1
+                _exit_to_cash(st, p)
+                want_short = False
 
     if st["cooldown"] > 0:
         st["cooldown"] -= 1
@@ -509,13 +549,16 @@ def handle_data(context, data):
         if st["side"] != "long":
             st["side"] = "long"
             st["extreme"] = close
+            st["entry_px"] = close
     elif target < 0:
         if st["side"] != "short":
             st["side"] = "short"
             st["extreme"] = close
+            st["entry_px"] = close
     else:
         st["side"] = ""
         st["extreme"] = 0.0
+        st["entry_px"] = 0.0
 
 
 def after_trading_end(context, data):

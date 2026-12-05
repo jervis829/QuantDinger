@@ -261,3 +261,35 @@ def test_paired_difference_ignores_symbols_the_baseline_lacks(runner):
         {"BTC": 1.0},
     )
     assert mean == 0.0 and t_stat == 0.0  # one symbol is not a comparison
+
+
+HARD_P = {"core_hard_stop_atr_d": 1.0, "core_trail_atr_d": 6.0}
+
+
+def test_the_fixed_stop_is_measured_from_the_entry(core):
+    # entry 100, daily ATR 2, one ATR of room -> the stop sits at 98 and stays
+    # at 98 however far the trade runs. A chandelier cannot do this: it only
+    # moves up, which is why a risk budget cannot be expressed against it.
+    assert core._hard_stop_breached("long", 97.9, 100.0, 2.0, HARD_P) is True
+    assert core._hard_stop_breached("long", 98.1, 100.0, 2.0, HARD_P) is False
+    # the same distance above the entry, for the mirrored side
+    assert core._hard_stop_breached("short", 102.1, 100.0, 2.0, HARD_P) is True
+    assert core._hard_stop_breached("short", 101.9, 100.0, 2.0, HARD_P) is False
+
+
+def test_the_fixed_stop_is_off_by_default(core):
+    off = {"core_hard_stop_atr_d": 0.0, "core_trail_atr_d": 6.0}
+
+    # every recorded run must be reproducible: with the stop off, nothing fires
+    assert core._hard_stop_breached("long", 1.0, 100.0, 2.0, off) is False
+    # and without an entry price there is no distance to measure
+    assert core._hard_stop_breached("long", 1.0, 0.0, 2.0, HARD_P) is False
+    # a flat book has nothing to stop out
+    assert core._hard_stop_breached("", 1.0, 100.0, 2.0, HARD_P) is False
+
+
+def test_the_runner_accepts_the_fixed_stop_override(runner):
+    # --params validates its keys against BASE; a missing key is a hard error,
+    # which is how a typo in the flag is meant to fail
+    assert "core_hard_stop_atr_d" in runner.BASE
+    assert runner.BASE["core_hard_stop_atr_d"] == 0.0

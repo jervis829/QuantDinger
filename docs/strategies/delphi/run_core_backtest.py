@@ -52,6 +52,7 @@ BASE = {
     "core_macd_slow": 26,
     "core_macd_signal": 9,
     "core_trail_atr_d": 6.0,
+    "core_hard_stop_atr_d": 0.0,
     "core_cooldown_bars": 72,
     "core_rebalance_band": 0.25,
     "core_rebalance_gap_bars": 24,
