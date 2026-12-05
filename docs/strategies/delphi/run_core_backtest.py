@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
 import time
 from pathlib import Path
@@ -43,7 +44,13 @@ BASE = {
     "core_max_gross": 1.00,
     "core_vol_floor": 0.15,
     "core_vol_lookback_d": 20,
+    "core_regime": "ema",
+    "core_fast_ema": 20,
+    "core_slow_ema": 50,
     "core_slope_lookback_d": 4,
+    "core_macd_fast": 12,
+    "core_macd_slow": 26,
+    "core_macd_signal": 9,
     "core_trail_atr_d": 6.0,
     "core_cooldown_bars": 72,
     "core_rebalance_band": 0.25,
@@ -88,6 +95,88 @@ def build_variants() -> list[dict]:
     ]
 
 
+# --------------------------------------------------------------- the sweep
+# The regime is the only part of this strategy that is still an opinion: a
+# trend is "close above the slow EMA, fast above slow, slow rising". EMA50 was
+# never more than a reasonable first guess, so the estimator is a parameter and
+# this grid is the set of estimators worth comparing.
+#
+# Read the protocol in README.md before using any of this. Twelve configs over
+# six correlated assets has a winner by construction; the sweep exists to
+# produce a *candidate*, and only an independent window or an independent set
+# of symbols can confirm one.
+SWEEP_BASE = dict(BASE, core_enable_short=0)
+
+SWEEP_GRID = [
+    ("ema20_50", "默认 EMA20/50", {}),
+    ("ema10_30", "快慢都缩短", {"core_fast_ema": 10, "core_slow_ema": 30}),
+    ("ema20_30", "只缩短慢线", {"core_slow_ema": 30}),
+    ("ema20_60", "慢线加长到 60", {"core_slow_ema": 60}),
+    ("ema30_60", "整体后移一档", {"core_fast_ema": 30, "core_slow_ema": 60}),
+    ("ema30_90", "更慢的一档", {"core_fast_ema": 30, "core_slow_ema": 90}),
+    ("ema50_100", "只为确认方向是否单调", {"core_fast_ema": 50, "core_slow_ema": 100}),
+    ("ema50_200", "经典长周期", {"core_fast_ema": 50, "core_slow_ema": 200}),
+    ("macd", "MACD 水上/水下（无斜率项）", {"core_regime": "macd"}),
+    ("ema20_50_macd", "EMA 与 MACD 同时成立", {"core_regime": "ema_macd"}),
+    ("slope2", "斜率窗口 4→2 天", {"core_slope_lookback_d": 2}),
+    ("slope8", "斜率窗口 4→8 天", {"core_slope_lookback_d": 8}),
+]
+
+
+def sweep_variants() -> list[dict]:
+    out = []
+    for cid, title, overrides in SWEEP_GRID:
+        params = dict(SWEEP_BASE)
+        params.update(overrides)
+        out.append({"id": cid, "title": title, "why": "regime sweep", "params": params})
+    return out
+
+
+def _render_sweep(rows: list[dict]) -> str:
+    """Rank configurations by mean Calmar, and show the spread behind the mean.
+
+    A single mean hides the only thing that matters for a rule meant to work on
+    every asset: whether it wins everywhere or once. So the table carries the
+    worst symbol, the count that beat buy & hold, and the number of episodes --
+    a config that only looks good because it traded twice is not a discovery.
+    """
+    by_variant: dict[str, list[dict]] = {}
+    for row in rows:
+        by_variant.setdefault(row["variant"], []).append(row)
+
+    lines = [
+        "",
+        "## Regime sweep (ranked by mean Calmar)",
+        "",
+        "| config | mean Calmar | worst Calmar | mean ret | mean dd | beats b&h | episodes |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    ranked = sorted(
+        by_variant.items(),
+        key=lambda kv: -(sum(r["calmar"] for r in kv[1]) / len(kv[1])),
+    )
+    for vid, group in ranked:
+        n = len(group)
+        mean_calmar = sum(r["calmar"] for r in group) / n
+        worst = min(r["calmar"] for r in group)
+        mean_ret = sum(r["return"] for r in group) / n
+        mean_dd = sum(r["max_dd"] for r in group) / n
+        beats = sum(1 for r in group if r["calmar"] > r.get("bh_calmar", 0.0))
+        episodes = sum(int(r.get("episodes", 0)) for r in group)
+        lines.append(
+            f"| `{vid}` | {mean_calmar:.2f} | {worst:.2f} | {mean_ret:+.0%} | "
+            f"{mean_dd:.0%} | {beats}/{n} | {episodes} |"
+        )
+    lines += [
+        "",
+        "Ranking is in-sample by construction: these are the symbols and the years",
+        "the strategy was designed on. The order below is a hypothesis, not a result.",
+        "Confirm it on the other half of the sample or on other symbols before",
+        "believing any row of it.",
+    ]
+    return "\n".join(lines)
+
+
 def code_for(instrument: str) -> str:
     source = STRATEGY.read_text(encoding="utf-8")
     marker = 'INSTRUMENT = "Crypto:BTC/USDT@swap"'
@@ -101,12 +190,20 @@ def parse_args(argv=None):
     parser.add_argument("--symbols", default="BTC,ETH,SOL")
     parser.add_argument("--variants", default="core")
     parser.add_argument("--list-variants", action="store_true")
+    parser.add_argument(
+        "--sweep", action="store_true",
+        help="run the pre-registered regime grid, long-only, and rank by mean Calmar",
+    )
     parser.add_argument("--start", default="2019-01-01")
     parser.add_argument("--end", default="2026-07-01")
     parser.add_argument("--data-dir", default=str(HERE / "data"))
     parser.add_argument("--out-dir", default=str(HERE / "out"))
     parser.add_argument("--fetch", action="store_true")
     parser.add_argument("--exchange", default="binance")
+    parser.add_argument(
+        "--params", default="",
+        help='JSON overrides applied to every chosen variant, e.g. --params \'{"core_regime":"macd"}\'',
+    )
     parser.add_argument("--diagnose", action="store_true")
     parser.add_argument("--confined", action="store_true")
     parser.add_argument("--initial-capital", type=float, default=10000.0)
@@ -125,15 +222,33 @@ def main(argv=None) -> int:
             print(f"{item['id']:<16} {item['title']}")
         return 0
 
+    if args.sweep:
+        variants = sweep_variants()
     known = {item["id"] for item in variants}
-    wanted = [name.strip() for name in args.variants.split(",") if name.strip()]
+    wanted = [name.strip() for name in args.variants.split(",") if name.strip()] if not args.sweep else []
     unknown = [name for name in wanted if name not in known]
     if unknown:
         raise SystemExit(
             f"unknown variant(s): {unknown}\nknown: {sorted(known)}\n"
             "run with --list-variants to see what each one changes"
         )
-    chosen = [item for item in variants if item["id"] in wanted]
+    chosen = variants if args.sweep else [item for item in variants if item["id"] in wanted]
+    if args.params:
+        try:
+            overrides = json.loads(args.params)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"--params is not valid JSON: {exc}") from exc
+        if not isinstance(overrides, dict):
+            raise SystemExit("--params must be a JSON object")
+        unknown = sorted(set(overrides) - set(BASE))
+        if unknown:
+            raise SystemExit(f"--params: unknown key(s) {unknown}\nknown: {sorted(BASE)}")
+        # Applied after variant construction so the sweep's own overrides are
+        # what is being changed, not silently replaced.
+        for item in chosen:
+            item["params"].update(overrides)
+        print(f"[params] overriding {sorted(overrides)}")
+
     if args.diagnose:
         for item in chosen:
             item["params"]["diag"] = 1
@@ -195,14 +310,14 @@ def main(argv=None) -> int:
             if diag_lines:
                 print(harness._explain_diag(diag_lines[-1]))
 
-    csv_path = out_dir / "delphi_core_results.csv"
+    csv_path = out_dir / ("delphi_core_sweep.csv" if args.sweep else "delphi_core_results.csv")
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
 
-    report = harness._render(rows, bases, pooled)
-    md_path = out_dir / "delphi_core_summary.md"
+    report = _render_sweep(rows) if args.sweep else harness._render(rows, bases, pooled)
+    md_path = out_dir / ("delphi_core_sweep.md" if args.sweep else "delphi_core_summary.md")
     md_path.write_text(report, encoding="utf-8")
     print(f"\nwrote {csv_path}\nwrote {md_path}\n")
     print(report)

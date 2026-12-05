@@ -118,9 +118,13 @@ def test_variant_defaults_are_the_strategy_defaults(runner, core):
         assert f"{key} " in source, f"{key} is not declared in the strategy"
         assert f'"{key}", ' in source, f"{key} has no default in _read_params"
         line = next(l for l in source.splitlines() if l.startswith(f"# @param {key} "))
-        assert float(line.split()[4]) == pytest.approx(float(value)), (
-            f"{line} disagrees with BASE[{key}]={value}"
-        )
+        declared_type, declared = line.split()[3], line.split()[4]
+        if declared_type == "str":
+            assert declared == value, f"{line} disagrees with BASE[{key}]={value}"
+        else:
+            assert float(declared) == pytest.approx(float(value)), (
+                f"{line} disagrees with BASE[{key}]={value}"
+            )
 
 
 def test_code_for_swaps_the_instrument(runner):
@@ -183,3 +187,50 @@ def test_the_cap_holds_when_the_order_is_expressed_in_quantity(core):
     assert "order_target_percent" not in calls
     assert "order_target_value" not in calls
     assert "order_target(symbol, target * equity / close" in source
+
+
+def test_ema_periods_become_the_conventional_alphas(core):
+    """2/(n+1), from the parameter, not from a constant.
+
+    If this drifts, every sweep row silently describes a different strategy
+    than its label says, and the ranking becomes noise with names.
+    """
+
+    class Context:
+        params = {"core_fast_ema": 10, "core_slow_ema": 30, "core_macd_slow": 26}
+
+    params = core._read_params(Context())
+
+    assert params["core_fast_alpha"] == pytest.approx(2 / 11)
+    assert params["core_slow_alpha"] == pytest.approx(2 / 31)
+    assert params["core_macd_slow_alpha"] == pytest.approx(2 / 27)
+
+
+def test_default_periods_reproduce_the_original_constants(core):
+    """EMA20/50 must be bit-identical to the hardcoded alphas they replaced."""
+
+    class Context:
+        params = {}
+
+    params = core._read_params(Context())
+
+    assert params["core_fast_alpha"] == pytest.approx(0.0952380952380952)   # 2/21
+    assert params["core_slow_alpha"] == pytest.approx(0.0392156862745098)   # 2/51
+
+
+def test_sweep_grid_changes_only_variants_it_names(runner):
+    grid = runner.sweep_variants()
+    ids = [item["id"] for item in grid]
+
+    assert len(ids) == len(set(ids))
+    # the first row must be the current default, or the sweep has no baseline
+    assert grid[0]["id"] == "ema20_50"
+    assert grid[0]["params"] == runner.SWEEP_BASE
+
+    for item in grid[1:]:
+        changed = {k for k in item["params"] if item["params"][k] != runner.SWEEP_BASE[k]}
+        assert changed, f"{item['id']} changes nothing"
+        assert changed <= set(runner.BASE), f"{item['id']} sets unknown keys {changed}"
+
+    # the sweep is long-only on purpose: shorts lost on 7 of 8 symbols
+    assert all(item["params"]["core_enable_short"] == 0 for item in grid)

@@ -496,6 +496,49 @@ target_value = equity * order.value * self.leverage     # runtime.py:1696
 `core_lever2`（风险预算翻倍 + 空头）一栏是全表最差的 Calmar：收益 630%–2284%，
 回撤 −62% 到 −98%。**风险预算是线性的，回撤不是。**
 
+### 制度指标是可换的：扫参协议
+
+EMA50 从来不是一个有依据的数，它只是第一个看起来合理的数。现在制度是参数化的：
+
+| 参数 | 默认 | 含义 |
+| --- | --- | --- |
+| `core_regime` | `ema` | `ema` 用均线堆叠；`macd` 用 MACD 水上/水下；`ema_macd` 两者同时成立 |
+| `core_fast_ema` / `core_slow_ema` | 20 / 50 | 日线快慢均线周期（alpha 一律 2/(n+1)） |
+| `core_slope_lookback_d` | 4 | 慢线斜率的天数窗口 |
+| `core_macd_fast` / `core_macd_slow` / `core_macd_signal` | 12 / 26 / 9 | 日线 MACD |
+
+`--sweep` 跑一组预注册的 12 个配置（全部长仓），按 **mean Calmar** 排名，同时列出
+最差标的、跑赢持有的标的数、episode 数：
+
+```bash
+python docs/strategies/delphi/run_core_backtest.py --sweep \
+  --symbols BTC,ETH,SOL,BNB,XRP,ADA,DOGE,AVAX \
+  --start 2019-01-01 --end 2022-12-31
+```
+
+**但排名表本身不是结论。** 12 组配置 × 8 个高度相关的标的，第一名必然存在，哪怕全
+是噪声 —— 那是排序，不是信息。所以判据写在跑之前：
+
+1. **选择**：2019-01→2022-12、8 个设计标的，按 mean Calmar 排名。
+2. **验证 A（时间）**：2023-01→2026-07、同一批标的再跑一次。冠军必须仍在 top 3，
+   且 mean Calmar 高于默认 `ema20_50`。
+3. **验证 B（标的）**：把冠军参数用 `--params` 套到 8 个样本外标的上：
+
+   ```bash
+   python docs/strategies/delphi/run_core_backtest.py \
+     --symbols LTC,LINK,DOT,ATOM,TRX,BCH,ETC,UNI --variants core_long_only --fetch \
+     --params '{"core_regime":"macd"}'
+   ```
+
+   要求 Calmar 高于持有 ≥ 6/8。
+
+**三步全过**，参数才算可信，才允许写进默认值；**任何一步不过**，退回 `ema20_50`
+并记录"扫参未通过" —— 那不是失败，那是把一次本会发生的自欺挡住了。
+
+一个额外的读法：如果 MACD 打败 EMA 系，先别高兴。MACD 的线就是两条 EMA 之差，
+和均线堆叠是同一信息的另一种估计 —— 两者在多标的上同向，说明信号是真的；如果它
+们在样本外套上互相翻转，说明赢的那个只是在拟合噪声的形状。
+
 ### 判据没过，以及它为什么没过
 
 上一轮预先写下的判据是「8 个标里至少 6 个 Calmar 高于持有」。实测 **5/8**：

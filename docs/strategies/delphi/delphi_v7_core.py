@@ -63,7 +63,13 @@ order_target_percent. See run_core_backtest.py for the local runner.
 # @param core_max_gross float 1.00 Maximum notional as a fraction of equity
 # @param core_vol_floor float 0.15 Realised vol below this is treated as this, capping leverage
 # @param core_vol_lookback_d int 20 Daily returns used for realised volatility
-# @param core_slope_lookback_d int 4 Days the EMA50 slope is measured over
+# @param core_regime str ema ema = fast/slow EMA stack; macd = MACD above zero; ema_macd = both
+# @param core_fast_ema int 20 Fast daily EMA period
+# @param core_slow_ema int 50 Slow daily EMA period
+# @param core_slope_lookback_d int 4 Days the slow EMA slope is measured over
+# @param core_macd_fast int 12 MACD fast EMA period
+# @param core_macd_slow int 26 MACD slow EMA period
+# @param core_macd_signal int 9 MACD signal EMA period
 # @param core_trail_atr_d float 6.0 Chandelier distance in daily ATRs
 # @param core_cooldown_bars int 72 Bars to stay flat after a trail exit
 # @param core_rebalance_band float 0.25 Re-target only when drift exceeds this many equity units
@@ -80,8 +86,9 @@ INSTRUMENT = "Crypto:BTC/USDT@swap"
 
 LEVERAGE = 3
 ATR_PERIOD_D = 14
-EMA20_ALPHA = 0.0952380952380952   # 2 / 21, literal: top-level values must be literal
-EMA50_ALPHA = 0.0392156862745098   # 2 / 51
+# EMA alphas are derived from the periods in _read_params: an EMA period is a
+# parameter here, not a constant, because "EMA50" was never anything more than
+# the first number that looked reasonable.
 HISTORY_BARS = 240
 WARMUP_BARS = 1400          # 55 daily candles of 24 bars plus slack
 DAY_MS = 86400000
@@ -102,9 +109,13 @@ def initialize(context):
         "last_ts": None,
         "d_closes": [],
         "d_trs": [],
-        "ema20_d": 0.0,
-        "ema50_d": 0.0,
-        "ema50_hist": [],
+        "ema_fast": 0.0,
+        "ema_slow": 0.0,
+        "ema_slow_hist": [],
+        "macd_fast": 0.0,
+        "macd_slow": 0.0,
+        "macd_signal": 0.0,
+        "macd_hist_hist": [],
         "day_key": None,
         "day": [],
         "target": 0.0,
@@ -139,7 +150,18 @@ def _read_params(context):
         "core_max_gross": float(get("core_max_gross", 1.00)),
         "core_vol_floor": float(get("core_vol_floor", 0.15)),
         "core_vol_lookback_d": int(get("core_vol_lookback_d", 20)),
+        "core_regime": str(get("core_regime", "ema") or "ema"),
+        "core_fast_ema": int(get("core_fast_ema", 20)),
+        "core_slow_ema": int(get("core_slow_ema", 50)),
         "core_slope_lookback_d": int(get("core_slope_lookback_d", 4)),
+        "core_macd_fast": int(get("core_macd_fast", 12)),
+        "core_macd_slow": int(get("core_macd_slow", 26)),
+        "core_macd_signal": int(get("core_macd_signal", 9)),
+        "core_fast_alpha": 2.0 / (max(2, int(get("core_fast_ema", 20))) + 1.0),
+        "core_slow_alpha": 2.0 / (max(2, int(get("core_slow_ema", 50))) + 1.0),
+        "core_macd_fast_alpha": 2.0 / (max(2, int(get("core_macd_fast", 12))) + 1.0),
+        "core_macd_slow_alpha": 2.0 / (max(2, int(get("core_macd_slow", 26))) + 1.0),
+        "core_macd_signal_alpha": 2.0 / (max(2, int(get("core_macd_signal", 9))) + 1.0),
         "core_trail_atr_d": float(get("core_trail_atr_d", 6.0)),
         "core_cooldown_bars": int(get("core_cooldown_bars", 72)),
         "core_rebalance_band": float(get("core_rebalance_band", 0.25)),
@@ -199,9 +221,23 @@ def _close_day(st, p):
         d_tr = max(d_hi - d_lo, abs(d_hi - prev), abs(d_lo - prev))
     closes.append(d_cl)
     st["d_trs"].append(d_tr)
-    st["ema20_d"] = d_cl if not st["ema20_d"] else EMA20_ALPHA * d_cl + (1 - EMA20_ALPHA) * st["ema20_d"]
-    st["ema50_d"] = d_cl if not st["ema50_d"] else EMA50_ALPHA * d_cl + (1 - EMA50_ALPHA) * st["ema50_d"]
-    st["ema50_hist"].append(st["ema50_d"])
+    fast_alpha = p["core_fast_alpha"]
+    slow_alpha = p["core_slow_alpha"]
+    st["ema_fast"] = d_cl if not st["ema_fast"] else fast_alpha * d_cl + (1 - fast_alpha) * st["ema_fast"]
+    st["ema_slow"] = d_cl if not st["ema_slow"] else slow_alpha * d_cl + (1 - slow_alpha) * st["ema_slow"]
+    st["ema_slow_hist"].append(st["ema_slow"])
+
+    # MACD on daily closes. The regime only needs its sign, but the signal line
+    # is what distinguishes "MACD above zero" from "MACD turning up", and both
+    # are cheap to carry.
+    macd_fast_alpha = p["core_macd_fast_alpha"]
+    macd_slow_alpha = p["core_macd_slow_alpha"]
+    signal_alpha = p["core_macd_signal_alpha"]
+    st["macd_fast"] = d_cl if not st["macd_fast"] else macd_fast_alpha * d_cl + (1 - macd_fast_alpha) * st["macd_fast"]
+    st["macd_slow"] = d_cl if not st["macd_slow"] else macd_slow_alpha * d_cl + (1 - macd_slow_alpha) * st["macd_slow"]
+    macd_line = st["macd_fast"] - st["macd_slow"]
+    st["macd_signal"] = macd_line if not st["macd_signal"] else signal_alpha * macd_line + (1 - signal_alpha) * st["macd_signal"]
+    st["macd_hist_hist"].append(macd_line - st["macd_signal"])
     st["day"] = []
 
 
@@ -331,7 +367,7 @@ def handle_data(context, data):
 
     _roll_day(st, ts, high, low, close, p)
 
-    if len(st["d_closes"]) < 60:
+    if len(st["d_closes"]) < max(60, p["core_slow_ema"] + 10, p["core_macd_slow"] + 10):
         st["diag"]["warmup"] += 1
         return
 
@@ -350,23 +386,39 @@ def handle_data(context, data):
         return
 
     # ------------------------------------------------------------- the regime
-    ema20_d, ema50_d = st["ema20_d"], st["ema50_d"]
+    ema_fast, ema_slow = st["ema_fast"], st["ema_slow"]
     last_d_close = st["d_closes"][-1]
     lookback = max(1, p["core_slope_lookback_d"])
-    hist = st["ema50_hist"]
+    hist = st["ema_slow_hist"]
     slope_up = slope_dn = False
     if len(hist) > lookback:
         past = hist[-1 - lookback]
-        slope_up = ema50_d > past
-        slope_dn = ema50_d < past
+        slope_up = ema_slow > past
+        slope_dn = ema_slow < past
 
-    want_long = last_d_close > ema50_d and ema20_d > ema50_d and slope_up
-    want_short = (
-        p["core_enable_short"]
-        and last_d_close < ema50_d
-        and ema20_d < ema50_d
-        and slope_dn
-    )
+    ema_long = last_d_close > ema_slow and ema_fast > ema_slow and slope_up
+    ema_short = last_d_close < ema_slow and ema_fast < ema_slow and slope_dn
+
+    # MACD 水上 / 水下: the line above or below zero is the slow/fast EMA
+    # difference, which is the same information as the EMA stack expressed a
+    # second way. It is here because "same information, different estimator" is
+    # exactly what a sweep should compare -- if both orderings agree across
+    # assets the signal is real, and if a parameter wins with one and loses
+    # with the other, it was fitting.
+    macd_line = st["macd_fast"] - st["macd_slow"]
+    macd_long = macd_line > 0.0
+    macd_short = macd_line < 0.0
+
+    mode = p["core_regime"]
+    if mode == "macd":
+        want_long = macd_long
+        want_short = p["core_enable_short"] and macd_short
+    elif mode == "ema_macd":
+        want_long = ema_long and macd_long
+        want_short = p["core_enable_short"] and ema_short and macd_short
+    else:
+        want_long = ema_long
+        want_short = p["core_enable_short"] and ema_short
     if want_long:
         st["diag"]["regime_up"] += 1
     elif want_short:
