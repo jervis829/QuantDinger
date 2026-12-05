@@ -132,6 +132,33 @@ def sweep_variants() -> list[dict]:
     return out
 
 
+BASELINE_CONFIG = "ema20_50"
+
+
+def _paired_vs_baseline(group: list[dict], baseline: dict[str, float]) -> tuple[float, float]:
+    """Mean Calmar difference against the default, and its paired t.
+
+    A ranking says which row is first; it does not say whether first is
+    different from second. Twelve configs over six correlated assets produce a
+    leader from noise alone, so the column that decides anything is this one:
+    if the gap between the leader and the default is inside the spread of the
+    per-symbol gaps, the leader is the default with a different label.
+    """
+    diffs = []
+    for row in group:
+        base = baseline.get(row["symbol"])
+        if base is None:
+            continue
+        diffs.append(float(row["calmar"]) - base)
+    if len(diffs) < 2:
+        return 0.0, 0.0
+    mean = sum(diffs) / len(diffs)
+    spread = harness._stdev(diffs)
+    if spread <= 0:
+        return mean, 0.0
+    return mean, mean / (spread / (len(diffs) ** 0.5))
+
+
 def _render_sweep(rows: list[dict]) -> str:
     """Rank configurations by mean Calmar, and show the spread behind the mean.
 
@@ -144,12 +171,17 @@ def _render_sweep(rows: list[dict]) -> str:
     for row in rows:
         by_variant.setdefault(row["variant"], []).append(row)
 
+    baseline = {
+        row["symbol"]: float(row["calmar"])
+        for row in by_variant.get(BASELINE_CONFIG, [])
+    }
     lines = [
         "",
         "## Regime sweep (ranked by mean Calmar)",
         "",
-        "| config | mean Calmar | worst Calmar | mean ret | mean dd | beats b&h | episodes |",
-        "|---|---|---|---|---|---|---|",
+        "| config | mean Calmar | Δ vs default | t vs default | worst Calmar | mean ret |"
+        " mean dd | beats b&h | episodes |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     ranked = sorted(
         by_variant.items(),
@@ -163,16 +195,24 @@ def _render_sweep(rows: list[dict]) -> str:
         mean_dd = sum(r["max_dd"] for r in group) / n
         beats = sum(1 for r in group if r["calmar"] > r.get("bh_calmar", 0.0))
         episodes = sum(int(r.get("episodes", 0)) for r in group)
+        if vid == BASELINE_CONFIG:
+            delta, paired_t = 0.0, 0.0
+        else:
+            delta, paired_t = _paired_vs_baseline(group, baseline)
         lines.append(
-            f"| `{vid}` | {mean_calmar:.2f} | {worst:.2f} | {mean_ret:+.0%} | "
-            f"{mean_dd:.0%} | {beats}/{n} | {episodes} |"
+            f"| `{vid}` | {mean_calmar:.2f} | {delta:+.2f} | {paired_t:+.1f} | {worst:.2f} | "
+            f"{mean_ret:+.0%} | {mean_dd:.0%} | {beats}/{n} | {episodes} |"
         )
     lines += [
         "",
         "Ranking is in-sample by construction: these are the symbols and the years",
         "the strategy was designed on. The order below is a hypothesis, not a result.",
-        "Confirm it on the other half of the sample or on other symbols before",
-        "believing any row of it.",
+        "",
+        "`t vs default` is the number that decides. It is the paired t-statistic of",
+        "the per-symbol Calmar difference against `ema20_50`; below ~2 the leader is",
+        "the default with a different label, and switching to it is chasing noise.",
+        "A real parameter shows up as a whole plateau of configs that all beat the",
+        "default with |t| > 2 -- not as one row at the top.",
     ]
     return "\n".join(lines)
 

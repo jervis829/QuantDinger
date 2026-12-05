@@ -234,3 +234,30 @@ def test_sweep_grid_changes_only_variants_it_names(runner):
 
     # the sweep is long-only on purpose: shorts lost on 7 of 8 symbols
     assert all(item["params"]["core_enable_short"] == 0 for item in grid)
+
+
+def test_paired_difference_against_the_default(runner):
+    """The leader must be distinguishable, not merely first."""
+    flat = [{"symbol": "BTC", "calmar": 1.5}, {"symbol": "ETH", "calmar": 1.5}]
+
+    mean, t_stat = runner._paired_vs_baseline(flat, {"BTC": 1.0, "ETH": 1.0})
+    assert mean == pytest.approx(0.5)
+    # identical gaps carry no evidence: zero spread, not infinite confidence
+    assert t_stat == 0.0
+
+    mixed = [
+        {"symbol": "BTC", "calmar": 2.0},
+        {"symbol": "ETH", "calmar": 1.1},
+        {"symbol": "SOL", "calmar": 1.4},
+    ]
+    mean, t_stat = runner._paired_vs_baseline(mixed, {"BTC": 1.0, "ETH": 1.0, "SOL": 1.0})
+    assert mean == pytest.approx(0.5)
+    assert t_stat == pytest.approx(1.89, abs=0.01)
+
+
+def test_paired_difference_ignores_symbols_the_baseline_lacks(runner):
+    mean, t_stat = runner._paired_vs_baseline(
+        [{"symbol": "BTC", "calmar": 2.0}, {"symbol": "NEW", "calmar": 9.0}],
+        {"BTC": 1.0},
+    )
+    assert mean == 0.0 and t_stat == 0.0  # one symbol is not a comparison
