@@ -278,6 +278,7 @@ def main(argv=None) -> int:
             "run with --list-variants to see what each one changes"
         )
     chosen = variants if args.sweep else [item for item in variants if item["id"] in wanted]
+    overrides: dict = {}
     if args.params:
         try:
             overrides = json.loads(args.params)
@@ -317,6 +318,7 @@ def main(argv=None) -> int:
 
     rows = []
     pooled: dict[str, dict] = {}
+    wrote_curves = False
     for variant in chosen:
         for base in bases:
             instrument = f"Crypto:{base}/{QUOTE}@swap"
@@ -330,6 +332,7 @@ def main(argv=None) -> int:
                 # curves, not the summary rows.
                 curve_dir = out_dir / "core_curves"
                 curve_dir.mkdir(parents=True, exist_ok=True)
+                wrote_curves = True
                 with (curve_dir / f"{variant['id']}_{base}.csv").open(
                     "w", newline="", encoding="utf-8"
                 ) as fh:
@@ -369,6 +372,15 @@ def main(argv=None) -> int:
             ]
             if diag_lines:
                 print(harness._explain_diag(diag_lines[-1]))
+
+    if wrote_curves:
+        # The curve files are named by variant and symbol only, so a run with
+        # --params silently replaces the ones an earlier configuration wrote.
+        # Building a portfolio out of a mixture of two configurations is the
+        # kind of mistake that produces a plausible number and no error, so say
+        # which configuration is on disk.
+        applied = ", ".join(f"{k}={v}" for k, v in sorted((overrides or {}).items())) or "defaults"
+        print(f"[curves] out/core_curves now holds this run's configuration ({applied})")
 
     csv_path = out_dir / ("delphi_core_sweep.csv" if args.sweep else "delphi_core_results.csv")
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
