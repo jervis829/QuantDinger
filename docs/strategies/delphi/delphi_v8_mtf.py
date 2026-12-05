@@ -1,72 +1,49 @@
 """
-Delphi VIII - three timeframes, one idea applied three times
-===========================================================
+Delphi VIII v2 -- implements STRATEGY_MTF_SPEC.md v2
+==================================================
 
-The question this file answers is not "which indicator" but "does a decision
-made at a slower clock survive being executed at a faster one". The bias comes
-from the daily bar, the permission from the 4H bar, and the entry from a
-pullback on the 1H bar. Nothing else is measured on a fourth clock.
+Four layers, each answering exactly one question. The whole file is arranged in
+that order, because the previous version failed by letting one layer answer two:
 
-    daily up    and 4H up    -> look for a long
-    daily down  and 4H down  -> look for a short
-    anything else            -> do nothing
+    daily   permits?   EMA20 > EMA50 and close > EMA50, on completed bars
+    4H      where?     trend intact (EMA20 > EMA50, close > EMA50) and price has
+                       retraced 0.5-2.0 4H-ATRs from the leg extreme
+    1H      when?      close reclaims the 1H EMA20
+    4H      wrong?     the stop goes behind the pullback segment's extreme,
+                       +/- 0.3 4H-ATRs (0.45 on the short side)
 
-`mtf_counter` = 1 relaxes the first two lines into "the 4H decides": daily up
-with 4H down becomes a short, daily down with 4H up becomes a long. That is the
-"或不做" branch of the design, so both readings are built in rather than guessed
-at -- and the runner runs both, because a design that only works when the daily
-is permitted to veto is a different strategy from one that only works when it
-is not.
+Why the stop is 4H and not 1H
+-----------------------------
+The thesis is a 4H thesis: "the 4H trend is intact and price came back to it".
+A stop at the 1H low is the noise extreme of that pullback, not its invalidation
+point, so price can take it out without the premise changing -- repeatedly. The
+previous version did exactly that and bled through streaks of small losses.
 
-The entry
----------
-A trend is not an entry. Waiting for the pullback is what turns a bias into a
-price you can risk against: the stop goes just under the low the pullback made,
-which is a level the market actually respected, not an arbitrary percentage.
+The wider stop also fixes the arithmetic: distance goes from ~1% to ~2.2%, so
+round-trip cost falls from 17.5% of R to 6-8%, and 1R becomes half a week
+instead of one day of noise.
 
-    long:  the 1H close was below the fast EMA (a pullback), then closes back
-           above it (企稳), and the dip was at least `mtf_pullback_atr` deep
-    stop:  the lowest low of that dip, minus `mtf_stop_buffer_atr`
+Exit shape
+----------
+    1. close through the stop            (the premise was wrong)
+    2. daily or 4H no longer agrees      (the premise is gone, stop never hit)
+    3. +2R: half off, rest to break-even (see below)
+    4. trail the rest behind confirmed 4H swings, tightening only
 
-The depth filter is what stops a two-bar wobble from being called a pullback,
-and it is expressed in ATRs so it means the same thing on BTC and on DOGE.
+The partial sits at 2R, not 1R: at a 40% win rate break-even needs W = 1.89R, and
+banking half at 1R caps W at 0.5*1 + 0.5*X, which needs X = 2.8R to survive.
+At 2R it needs 1.77R, which a 4H structure trail can actually deliver. 2R also
+happens to land near the prior leg extreme, which is the first level that
+actually resists.
 
-Size from the stop, not from a vol target
------------------------------------------
-`mtf_risk_frac` of equity is what a stopped-out trade costs, so
+What this file does not do
+--------------------------
+The portfolio caps (3 concurrent, 2% total risk, half-size for the second and
+third same-direction position) are a live-trading rule. The local backtest runs
+one symbol at a time, so there is nothing to cap. They are in the spec, not here.
 
-    notional = risk_frac * equity / stop_distance
-
-and the stop distance is measured before the order, which is the whole point of
-a structural stop. Two guards: a stop closer than `mtf_min_stop_atr` is noise
-wearing a stop's clothes, and one wider than `mtf_max_stop_atr` is a broken bar
-or a gap, not a trade.
-
-Exit
-----
-Four rules, in this order:
-
-    stop       the close crosses the pullback extreme (the whole reason the
-               entry was chosen there)
-    bias       the daily or the 4H stops agreeing -- the premise is gone even
-               though the stop was never hit, which is how most of these
-               trades actually die
-    +1R        half comes off, and the rest moves to break-even
-    trail      the remainder ratschets behind the last confirmed 4H swing low,
-               and that is the only thing allowed to raise the stop
-
-The partial is not decoration. A 1R structural stop with no way to keep a
-winner caps every trade at a fraction of an R while every loss costs exactly
-one, and at a 0.14% round trip that shape cannot pay for itself. Taking half at
-1R and trailing the rest is what lets the winners that pay for the losers exist
-at all. Before +1R the stop does not move: tightening it earlier was measured
-on the daily book and lost on all eight symbols.
-
-What is not modelled
---------------------
-Perpetual funding, margin and liquidation. A levered `@swap` run therefore
-overstates a short-heavy result; subtract funding before believing it. Fills
-are the next bar's open, so a stop measured at 1.5% can cost more than 1.5%.
+Perpetual funding, margin and liquidation are not modelled. A levered @swap run
+overstates a long-heavy result by roughly 2%/year at this exposure.
 """
 
 INSTRUMENT = "Crypto:BTC/USDT@swap"
@@ -74,26 +51,30 @@ INSTRUMENT = "Crypto:BTC/USDT@swap"
 HISTORY_BARS = 1600
 WARMUP_BARS = 1500
 LEVERAGE = 3
-# Literal on purpose: the V2 contract refuses a top-level BinOp, and a
-# strategy that fails to compile looks exactly like a strategy that never trades.
+# Literals on purpose: the V2 contract refuses a top-level BinOp, and a strategy
+# that fails to compile looks exactly like a strategy that never trades.
 DAY_MS = 86400000
 FOUR_H_MS = 14400000
 DIAG_EVERY = 250
 
-# @param mtf_fast int 20 Fast EMA period, applied on the daily, 4H and 1H clocks
-# @param mtf_slow int 50 Slow EMA period, applied on the daily, 4H and 1H clocks
-# @param mtf_counter int 0 range=0:1:1 Let the 4H decide alone, ignoring the daily veto
+# @param mtf_fast int 20 Fast EMA period on all three clocks
+# @param mtf_slow int 50 Slow EMA period on all three clocks
+# @param mtf_depth_min float 0.5 Pullback must reach this many 4H ATRs to count
+# @param mtf_depth_max float 2.0 Deeper than this is a knife, not a pullback
+# @param mtf_zone_bars int 12 4H bars a pullback zone stays valid
+# @param mtf_atr4h_period int 24 4H bars in the ATR used for depth and stops
+# @param mtf_buffer_atr float 0.3 Long stop buffer, in 4H ATRs
+# @param mtf_short_buffer_atr float 0.45 Short stop buffer: wicks up, not down
+# @param mtf_min_stop_pct float 0.01 Reject a stop closer than this fraction of price
+# @param mtf_max_stop_atr float 3.0 Reject a stop wider than this many 4H ATRs
 # @param mtf_enable_short int 1 range=0:1:1 Trade the mirrored down side
-# @param mtf_pullback_atr float 0.5 Minimum pullback depth in 1H ATRs before an entry counts
-# @param mtf_stop_buffer_atr float 0.3 Stop this many 1H ATRs under the pullback low
-# @param mtf_min_stop_atr float 0.3 Reject entries whose stop is closer than this many 1H ATRs
-# @param mtf_max_stop_atr float 3.0 Reject entries whose stop is wider than this many 1H ATRs
-# @param mtf_risk_frac float 0.005 Equity risked per trade, which sets the position size
-# @param mtf_partial_at_r float 1.0 Take part of the position off at this many R
+# @param mtf_partial_at_r float 2.0 Take part of the position off at this many R (0 = never)
 # @param mtf_partial_frac float 0.5 Fraction banked there; the rest trails 4H structure
+# @param mtf_risk_frac float 0.005 Equity risked per trade, which sets the position size
 # @param mtf_max_gross float 1.0 Maximum notional as a fraction of equity
-# @param mtf_atr_period int 24 1H bars in the ATR used for stops and depth
-# @param mtf_cooldown_bars int 12 Bars to stay flat after an exit
+# @param mtf_cooldown_bars int 6 Bars to stay flat after an exit
+# @param mtf_max_entries_per_leg int 2 Entries allowed inside one 4H leg
+# @param mtf_scale_1h int 0 range=0:1:1 Measure depth and stop on the 1H clock (scale experiment)
 # @param mtf_min_day_bars int 18 Drop a UTC day with fewer 1H bars than this
 # @param trade_start str 2019-01-01 Signals are ignored before this UTC date (warm-up only)
 # @param diag int 0 range=0:1:1 Log the gate counters at the end (1 = on)
@@ -123,14 +104,22 @@ def initialize(context):
         "h4_closes": [],
         "h4_highs": [],
         "h4_lows": [],
-        "h4_swing_low": 0.0,
-        "h4_swing_high": 0.0,
+        "h4_trs": [],
+        "h4_last_close": 0.0,
         "h4_ema_fast": 0.0,
         "h4_ema_slow": 0.0,
+        "h4_swing_low": 0.0,
+        "h4_swing_high": 0.0,
+        "leg_side": "",
+        "leg_ext": 0.0,
+        "leg_opp": 0.0,
+        "leg_zone_bars": 0,
+        "leg_entries": 0,
+        "leg_locked": False,
+        "h1_ext": 0.0,
+        "h1_opp": 0.0,
+        "h1_ext_ref": 0.0,
         "ema_1h_fast": 0.0,
-        "trs": [],
-        "pb_high": 0.0,
-        "pb_low": 0.0,
         "side": "",
         "entry_px": 0.0,
         "stop_px": 0.0,
@@ -143,14 +132,19 @@ def initialize(context):
             "bias_long": 0,
             "bias_short": 0,
             "bias_flat": 0,
-            "pullback_seen": 0,
-            "stop_band_reject": 0,
+            "zone_open": 0,
+            "zone_expired": 0,
+            "depth_shallow": 0,
+            "depth_deep": 0,
+            "trigger_hold": 0,
             "entries": 0,
+            "stop_band_reject": 0,
+            "leg_cap_blocked": 0,
+            "cooldown_blocked": 0,
             "stop_exit": 0,
             "bias_exit": 0,
             "partials": 0,
             "trail_raises": 0,
-            "cooldown_blocked": 0,
             "gross_capped": 0,
             "orders": 0,
             "no_equity": 0,
@@ -169,18 +163,22 @@ def _read_params(context):
         "mtf_slow": slow,
         "alpha_fast": 2.0 / (fast + 1.0),
         "alpha_slow": 2.0 / (slow + 1.0),
-        "mtf_counter": int(get("mtf_counter", 0)),
-        "mtf_enable_short": int(get("mtf_enable_short", 1)),
-        "mtf_pullback_atr": float(get("mtf_pullback_atr", 0.5)),
-        "mtf_stop_buffer_atr": float(get("mtf_stop_buffer_atr", 0.3)),
-        "mtf_min_stop_atr": float(get("mtf_min_stop_atr", 0.3)),
+        "mtf_depth_min": float(get("mtf_depth_min", 0.5)),
+        "mtf_depth_max": float(get("mtf_depth_max", 2.0)),
+        "mtf_zone_bars": max(1, int(get("mtf_zone_bars", 12))),
+        "mtf_atr4h_period": max(2, int(get("mtf_atr4h_period", 24))),
+        "mtf_buffer_atr": float(get("mtf_buffer_atr", 0.3)),
+        "mtf_short_buffer_atr": float(get("mtf_short_buffer_atr", 0.45)),
+        "mtf_min_stop_pct": float(get("mtf_min_stop_pct", 0.01)),
         "mtf_max_stop_atr": float(get("mtf_max_stop_atr", 3.0)),
-        "mtf_risk_frac": float(get("mtf_risk_frac", 0.005)),
-        "mtf_partial_at_r": float(get("mtf_partial_at_r", 1.0)),
+        "mtf_enable_short": int(get("mtf_enable_short", 1)),
+        "mtf_partial_at_r": float(get("mtf_partial_at_r", 2.0)),
         "mtf_partial_frac": min(0.9, max(0.05, float(get("mtf_partial_frac", 0.5)))),
+        "mtf_risk_frac": float(get("mtf_risk_frac", 0.005)),
         "mtf_max_gross": float(get("mtf_max_gross", 1.0)),
-        "mtf_atr_period": max(2, int(get("mtf_atr_period", 24))),
-        "mtf_cooldown_bars": max(0, int(get("mtf_cooldown_bars", 12))),
+        "mtf_cooldown_bars": max(0, int(get("mtf_cooldown_bars", 6))),
+        "mtf_max_entries_per_leg": max(1, int(get("mtf_max_entries_per_leg", 2))),
+        "mtf_scale_1h": int(get("mtf_scale_1h", 0)),
         "mtf_min_day_bars": max(1, int(get("mtf_min_day_bars", 18))),
         "trade_start": str(get("trade_start", "2019-01-01") or "2019-01-01"),
         "diag": int(get("diag", 0)),
@@ -230,9 +228,9 @@ def _roll_day(st, bar_ts, close, p):
 def _scan_swings(st):
     """Last confirmed 4H swing, one bar either side.
 
-    A pivot needs the bar after it to exist, so this only ever reports
-    structure that was already true on the previous close -- which is the only
-    kind a stop may be placed behind.
+    A pivot needs the bar after it to exist, so this only ever reports structure
+    that was already true on the previous close -- which is the only kind a stop
+    may be placed behind.
     """
     lows = st["h4_lows"]
     highs = st["h4_highs"]
@@ -244,25 +242,85 @@ def _scan_swings(st):
         st["h4_swing_high"] = highs[-2]
 
 
+def _leg_update(st, high, low):
+    """Track the leg extreme and the pullback segment that followed it.
+
+    `leg_ext` is the highest high since the 4H stack turned up; `leg_opp` is the
+    lowest low since that high. The distance between them, in 4H ATRs, is the
+    pullback depth -- and it is measured from the leg high, never from a 1H
+    swing, or a 5% 4H decline hands you a dozen separate "qualified" dips.
+    """
+    closes = st["h4_closes"]
+    if not closes:
+        return
+    up = st["h4_ema_fast"] > st["h4_ema_slow"] and closes[-1] > st["h4_ema_slow"]
+    dn = st["h4_ema_fast"] < st["h4_ema_slow"] and closes[-1] < st["h4_ema_slow"]
+    if up:
+        if st["leg_side"] != "long":
+            st["leg_side"] = "long"
+            st["leg_ext"] = high
+            st["leg_opp"] = low
+            st["leg_zone_bars"] = 0
+            st["leg_entries"] = 0
+            st["leg_locked"] = False
+        elif high > st["leg_ext"]:
+            st["leg_ext"] = high
+            st["leg_opp"] = low
+        elif low < st["leg_opp"]:
+            st["leg_opp"] = low
+        return
+    if dn:
+        if st["leg_side"] != "short":
+            st["leg_side"] = "short"
+            st["leg_ext"] = low
+            st["leg_opp"] = high
+            st["leg_zone_bars"] = 0
+            st["leg_entries"] = 0
+            st["leg_locked"] = False
+        elif low < st["leg_ext"]:
+            st["leg_ext"] = low
+            st["leg_opp"] = high
+        elif high > st["leg_opp"]:
+            st["leg_opp"] = high
+        return
+    # Neither side holds: the 4H premise is gone, and a new leg starts whenever
+    # the stack re-forms. Old extremes must not leak into it.
+    st["leg_side"] = ""
+    st["leg_ext"] = 0.0
+    st["leg_opp"] = 0.0
+    st["leg_zone_bars"] = 0
+    st["leg_entries"] = 0
+    st["leg_locked"] = False
+
+
 def _close_4h(st, p):
-    """Fold the pending 1H bars of one 4-hour bucket into a completed 4H close."""
+    """Fold the pending 1H bars of one 4-hour bucket into a completed 4H bar."""
     if st["h4_close"] <= 0.0:
         return
     close = st["h4_close"]
+    high = st["h4_high"]
+    low = st["h4_low"]
+    prev = st["h4_last_close"]
+    if prev > 0.0:
+        st["h4_trs"].append(max(high - low, abs(high - prev), abs(low - prev)))
+        if len(st["h4_trs"]) > 400:
+            del st["h4_trs"][:-400]
+    st["h4_last_close"] = close
     st["h4_closes"].append(close)
-    st["h4_highs"].append(st["h4_high"])
-    st["h4_lows"].append(st["h4_low"])
+    st["h4_highs"].append(high)
+    st["h4_lows"].append(low)
     if len(st["h4_closes"]) > 400:
         del st["h4_closes"][:-400]
         del st["h4_highs"][:-400]
         del st["h4_lows"][:-400]
-    _scan_swings(st)
     if st["h4_ema_fast"] == 0.0:
         st["h4_ema_fast"] = close
         st["h4_ema_slow"] = close
     else:
         st["h4_ema_fast"] = p["alpha_fast"] * close + (1 - p["alpha_fast"]) * st["h4_ema_fast"]
         st["h4_ema_slow"] = p["alpha_slow"] * close + (1 - p["alpha_slow"]) * st["h4_ema_slow"]
+    _scan_swings(st)
+    _leg_update(st, high, low)
     st["h4_high"] = 0.0
     st["h4_low"] = 0.0
     st["h4_close"] = 0.0
@@ -280,8 +338,8 @@ def _roll_4h(st, bar_ts, high, low, close, p):
     st["h4_close"] = close
 
 
-def _atr(st, period):
-    trs = st["trs"]
+def _atr4h(st, period):
+    trs = st["h4_trs"]
     if len(trs) < period:
         return 0.0
     return sum(trs[-period:]) / float(period)
@@ -295,6 +353,15 @@ def _trend(closes, ema_fast, ema_slow):
     up = close > ema_slow and ema_fast > ema_slow
     down = close < ema_slow and ema_fast < ema_slow
     return up, down
+
+
+def _depth(st, side, price, atr4h):
+    """How far price has retraced from the leg extreme, in 4H ATR units."""
+    if atr4h <= 0.0 or st["leg_ext"] <= 0.0:
+        return 0.0
+    if side == "long":
+        return (st["leg_ext"] - price) / atr4h
+    return (price - st["leg_ext"]) / atr4h
 
 
 # ---------------------------------------------------------------------- sizing
@@ -323,10 +390,22 @@ def _size(equity, close, stop_distance, p, st):
     return notional_frac * equity / close
 
 
+def _stop_price(side, opp, atr4h, p):
+    """The stop behind the pullback extreme, with the side's own buffer.
+
+    Shorts get the wider one because crypto moves up in liquidation wicks: the
+    same buffer value gets swept more often on the short side, so the asymmetry
+    is in the market and belongs in the parameter.
+    """
+    if side == "long":
+        return opp - p["mtf_buffer_atr"] * atr4h
+    return opp + p["mtf_short_buffer_atr"] * atr4h
+
+
 # -------------------------------------------------------------- the open trade
 def _position_amount(symbol):
-    # Same allowlisted call the daily book uses; a missing position is 0, not
-    # an exception, because the first bar of a run always has none.
+    # Same allowlisted call the daily book uses; a missing position is 0, not an
+    # exception, because the first bar of a run always has none.
     try:
         return float(get_position(symbol).amount or 0.0)
     except (AttributeError, TypeError, ValueError):
@@ -342,10 +421,10 @@ def _r_progress(st, side, close):
     return (st["entry_px"] - close) / st["r_dist"]
 
 
-def _trail_stop(st, side, atr, p):
+def _trail_stop(st, side, atr4h, p):
     """Ratchet the stop behind the last confirmed 4H swing. Never loosens."""
-    buffer = p["mtf_stop_buffer_atr"] * atr
     if side == "long":
+        buffer = p["mtf_buffer_atr"] * atr4h
         swing = st["h4_swing_low"]
         if swing <= 0.0:
             return
@@ -354,6 +433,7 @@ def _trail_stop(st, side, atr, p):
             st["stop_px"] = candidate
             st["diag"]["trail_raises"] += 1
     else:
+        buffer = p["mtf_short_buffer_atr"] * atr4h
         swing = st["h4_swing_high"]
         if swing <= 0.0:
             return
@@ -364,14 +444,14 @@ def _trail_stop(st, side, atr, p):
 
 
 def _bank_half(st, p, symbol, side, close):
-    """At +1R take half off and move the rest to break-even.
+    """At +2R take half off and move the rest to break-even.
 
-    This is the half of the design that was missing: a 1R stop with no way to
-    keep a winning trade stops out of the right tail that pays for the losing
-    ones. The remainder then trails 4H structure, so a trend trade can live for
-    days while its risk stays at zero.
+    The partial is not decoration: a stop with no way to keep a winner caps every
+    trade at a fraction of an R while every loss costs a full one. At a 40% win
+    rate break-even needs W = 1.89R; banking half at 2R leaves the remainder
+    needing 1.77R, which is reachable. Banking half at 1R would need 2.8R.
     """
-    if st["partial_done"]:
+    if st["partial_done"] or p["mtf_partial_at_r"] <= 0.0:
         return False
     if _r_progress(st, side, close) < p["mtf_partial_at_r"]:
         return False
@@ -396,8 +476,7 @@ def _flat(st, p):
     st["r_dist"] = 0.0
     st["partial_done"] = False
     st["cooldown"] = p["mtf_cooldown_bars"]
-    st["pb_high"] = 0.0
-    st["pb_low"] = 0.0
+    st["leg_locked"] = False
 
 
 # ------------------------------------------------------------------ the engine
@@ -430,18 +509,13 @@ def handle_data(context, data):
     st["ema_1h_fast"] = close if st["ema_1h_fast"] == 0.0 else (
         alpha_fast * close + (1 - alpha_fast) * st["ema_1h_fast"]
     )
-    prev_close = st["prev_close"]
-    if prev_close > 0.0:
-        st["trs"].append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
-        if len(st["trs"]) > 400:
-            del st["trs"][:-400]
     st["prev_close"] = close
 
-    if len(st["d_closes"]) < p["mtf_slow"] // 2 or len(st["h4_closes"]) < p["mtf_slow"] // 2:
+    if len(st["d_closes"]) < p["mtf_slow"] or len(st["h4_closes"]) < p["mtf_slow"]:
         st["diag"]["warmup"] += 1
         return
-    atr = _atr(st, p["mtf_atr_period"])
-    if atr <= 0.0:
+    atr4h = _atr4h(st, p["mtf_atr4h_period"])
+    if atr4h <= 0.0:
         st["diag"]["warmup"] += 1
         return
 
@@ -450,16 +524,24 @@ def handle_data(context, data):
         st["diag"]["warmup"] += 1
         return
 
-    # --- bias -----------------------------------------------------------
+    # --- 1H references, only when the scale experiment asks for them -----
+    if st["leg_side"]:
+        if st["leg_ext"] != st["h1_ext_ref"]:
+            st["h1_ext_ref"] = st["leg_ext"]
+            st["h1_ext"] = high
+            st["h1_opp"] = low
+        elif st["leg_side"] == "long":
+            st["h1_ext"] = max(st["h1_ext"], high)
+            st["h1_opp"] = min(st["h1_opp"], low)
+        else:
+            st["h1_ext"] = min(st["h1_ext"], low)
+            st["h1_opp"] = max(st["h1_opp"], high)
+
+    # --- the two slow layers --------------------------------------------
     d_up, d_dn = _trend(st["d_closes"], st["d_ema_fast"], st["d_ema_slow"])
     h4_up, h4_dn = _trend(st["h4_closes"], st["h4_ema_fast"], st["h4_ema_slow"])
-    if p["mtf_counter"]:
-        # "跟随 4H"：日线不再否决方向
-        bias_long = h4_up
-        bias_short = h4_dn and p["mtf_enable_short"]
-    else:
-        bias_long = d_up and h4_up
-        bias_short = d_dn and h4_dn and p["mtf_enable_short"]
+    bias_long = d_up and h4_up
+    bias_short = d_dn and h4_dn and p["mtf_enable_short"]
     if bias_long:
         st["diag"]["bias_long"] += 1
     elif bias_short:
@@ -473,7 +555,6 @@ def handle_data(context, data):
             st["diag"]["cooldown_blocked"] += 1
             bias_long = bias_short = False
 
-    ema_1h = st["ema_1h_fast"]
     equity = _equity(context)
     if equity <= 0.0:
         st["diag"]["no_equity"] += 1
@@ -496,79 +577,88 @@ def handle_data(context, data):
             return
         _bank_half(st, p, symbol, side, close)
         if st["partial_done"]:
-            _trail_stop(st, side, atr, p)
-        # A position never looks for a second entry: the pullback engine below
-        # would otherwise re-target the quantity mid-trade and reset its risk.
+            _trail_stop(st, side, atr4h, p)
+        # A position never looks for a second entry: the zone engine below would
+        # otherwise re-target the quantity mid-trade and reset its risk.
         return
 
-    # --- pullback bookkeeping -------------------------------------------
-    # pb_high is the high of the leg that a pullback would be measured against;
-    # pb_low is the low of the dip. Both reset when the bias is lost, so a
-    # pullback from three weeks ago is never the reference for today's entry.
+    # --- the two fast layers --------------------------------------------
     if not bias_long and not bias_short:
-        st["pb_high"] = 0.0
-        st["pb_low"] = 0.0
+        st["leg_locked"] = False
         return
+    side = "long" if bias_long else "short"
 
-    want_long = bias_long
-    if want_long:
-        if close > ema_1h:
-            if st["pb_low"] > 0.0:
-                depth = st["pb_high"] - st["pb_low"] if st["pb_high"] > 0.0 else 0.0
-                if depth >= p["mtf_pullback_atr"] * atr:
-                    st["diag"]["pullback_seen"] += 1
-                    stop_px = st["pb_low"] - p["mtf_stop_buffer_atr"] * atr
-                    _enter(context, st, p, symbol, "long", close, stop_px, atr, equity)
-                    st["pb_high"] = 0.0
-                    st["pb_low"] = 0.0
-                    return
-            if st["pb_high"] < high:
-                st["pb_high"] = high
-            st["pb_low"] = 0.0
-        else:
-            if st["pb_high"] <= 0.0:
-                st["pb_high"] = high
-            st["pb_low"] = low if st["pb_low"] == 0.0 else min(st["pb_low"], low)
-        return
-
-    if close < ema_1h:
-        if st["pb_high"] > 0.0:
-            depth = st["pb_high"] - st["pb_low"] if st["pb_low"] > 0.0 else 0.0
-            if depth >= p["mtf_pullback_atr"] * atr:
-                st["diag"]["pullback_seen"] += 1
-                stop_px = st["pb_low"] + p["mtf_stop_buffer_atr"] * atr
-                _enter(context, st, p, symbol, "short", close, stop_px, atr, equity)
-                st["pb_high"] = 0.0
-                st["pb_low"] = 0.0
-                return
-        if st["pb_low"] == 0.0 or low < st["pb_low"]:
-            st["pb_low"] = low
-        st["pb_high"] = 0.0
+    # Depth from the leg extreme, in 4H ATRs. With the scale experiment on, the
+    # leg extreme and the pullback extreme are the 1H ones instead -- a coherent
+    # 1H version, not a 1H stop glued onto a 4H depth.
+    if p["mtf_scale_1h"]:
+        opp = st["h1_opp"]
+        depth = 0.0
+        if atr4h > 0.0 and st["h1_ext"] > 0.0:
+            moved = (st["h1_ext"] - close) if side == "long" else (close - st["h1_ext"])
+            depth = moved / atr4h
     else:
-        if st["pb_low"] <= 0.0:
-            st["pb_low"] = low
-        st["pb_high"] = high if st["pb_high"] == 0.0 else max(st["pb_high"], high)
+        opp = st["leg_opp"]
+        depth = _depth(st, side, close, atr4h)
+
+    if depth < p["mtf_depth_min"]:
+        st["diag"]["depth_shallow"] += 1
+        st["leg_zone_bars"] = 0
+        st["leg_locked"] = False
+        return
+    if depth > p["mtf_depth_max"]:
+        # Past this the 4H trend is bending, not breathing. The trade here is to
+        # wait for the stack to re-form, not to buy the knife.
+        st["diag"]["depth_deep"] += 1
+        st["leg_zone_bars"] = 0
+        st["leg_locked"] = False
+        return
+
+    st["diag"]["zone_open"] += 1
+    if st["leg_locked"]:
+        return
+    if st["leg_zone_bars"] > p["mtf_zone_bars"]:
+        st["diag"]["zone_expired"] += 1
+        return
+    if st["leg_entries"] >= p["mtf_max_entries_per_leg"]:
+        st["diag"]["leg_cap_blocked"] += 1
+        return
+
+    # 1H: has the falling stopped? One condition, and it is the cheap one.
+    if side == "long":
+        if close <= st["ema_1h_fast"]:
+            st["diag"]["trigger_hold"] += 1
+            return
+    elif close >= st["ema_1h_fast"]:
+        st["diag"]["trigger_hold"] += 1
+        return
+    stop_px = _stop_price(side, opp, atr4h, p)
+    _enter(context, st, p, symbol, side, close, stop_px, atr4h, equity)
 
 
-def _enter(context, st, p, symbol, side, close, stop_px, atr, equity):
+def _enter(context, st, p, symbol, side, close, stop_px, atr4h, equity):
     """One entry, all of its guards, and the order that follows from them."""
     if side == "long":
         distance = close - stop_px
     else:
         distance = stop_px - close
     if distance <= 0.0:
+        st["leg_locked"] = True
         return
-    if distance < p["mtf_min_stop_atr"] * atr or distance > p["mtf_max_stop_atr"] * atr:
-        # A stop inside the noise band, or one wider than the bar structure can
-        # justify, is not a trade with a known risk -- it is a trade with an
-        # unknown one dressed up as a known one.
+    if distance < p["mtf_min_stop_pct"] * close or distance > p["mtf_max_stop_atr"] * atr4h:
+        # A stop inside the cost band, or one wider than the 4H structure can
+        # justify, is not a trade with a known risk. Skip it and wait for the
+        # next zone rather than widening the stop to make it fit.
         st["diag"]["stop_band_reject"] += 1
+        st["leg_locked"] = True
         return
     if equity <= 0.0:
         st["diag"]["no_equity"] += 1
+        st["leg_locked"] = True
         return
     quantity = _size(equity, close, distance, p, st)
     if quantity <= 0.0:
+        st["leg_locked"] = True
         return
     st["diag"]["orders"] += 1
     st["diag"]["entries"] += 1
@@ -578,8 +668,8 @@ def _enter(context, st, p, symbol, side, close, stop_px, atr, equity):
     st["stop_px"] = stop_px
     st["r_dist"] = distance
     st["partial_done"] = False
-    st["pb_high"] = 0.0
-    st["pb_low"] = 0.0
+    st["leg_entries"] += 1
+    st["leg_locked"] = True
 
 
 def after_trading_end(context, data):

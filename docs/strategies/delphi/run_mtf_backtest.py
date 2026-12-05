@@ -10,15 +10,17 @@ produced by the same machinery.
     python docs/strategies/delphi/run_mtf_backtest.py --symbols BTC,ETH
     python docs/strategies/delphi/run_mtf_backtest.py --list-variants
 
-The counter-trend cells (daily up with 4H down, and the mirror) were decided
-against: they are the only branch that can plausibly drag a 40% win rate under
-30%, and the daily agreeing is the cheapest filter available. They stay in the
-runner as a counterfactual, because "the daily is decoration" is a claim the
-data can settle and a preference cannot.
+The default variant is STRATEGY_MTF_SPEC.md v2 exactly as written. Everything
+else is one of the four experiments in section 14.2, and each exists to settle a
+question that the specification cannot answer by argument:
 
-    mtf_align       daily and 4H must agree          (the decision: run this)
-    mtf_align_long  the same, long side only         (does the short side pay?)
-    mtf_4h          the 4H decides, the daily vetoes nothing   (counterfactual)
+    spec        daily permits, 4H locates, 1H times, 4H structure stops
+    short_off   the same without the short side
+    scale_1h    depth and stop measured on the 1H clock instead (experiment A+B)
+    partial_1r  bank half at 1R instead of 2R (experiment C)
+    stop_only   no partial and no trail: stop or premise, nothing else (C, arm 3)
+
+A variant is a measurement, not a candidate. Only `spec` is the strategy.
 """
 
 from __future__ import annotations
@@ -42,18 +44,22 @@ QUOTE = "USDT"
 BASE = {
     "mtf_fast": 20,
     "mtf_slow": 50,
-    "mtf_counter": 0,
-    "mtf_enable_short": 1,
-    "mtf_pullback_atr": 0.5,
-    "mtf_stop_buffer_atr": 0.3,
-    "mtf_min_stop_atr": 0.3,
+    "mtf_depth_min": 0.5,
+    "mtf_depth_max": 2.0,
+    "mtf_zone_bars": 12,
+    "mtf_atr4h_period": 24,
+    "mtf_buffer_atr": 0.3,
+    "mtf_short_buffer_atr": 0.45,
+    "mtf_min_stop_pct": 0.01,
     "mtf_max_stop_atr": 3.0,
-    "mtf_risk_frac": 0.005,
-    "mtf_partial_at_r": 1.0,
+    "mtf_enable_short": 1,
+    "mtf_partial_at_r": 2.0,
     "mtf_partial_frac": 0.5,
+    "mtf_risk_frac": 0.005,
     "mtf_max_gross": 1.0,
-    "mtf_atr_period": 24,
-    "mtf_cooldown_bars": 12,
+    "mtf_cooldown_bars": 6,
+    "mtf_max_entries_per_leg": 2,
+    "mtf_scale_1h": 0,
     "mtf_min_day_bars": 18,
     "trade_start": "2019-01-01",
 }
@@ -66,12 +72,16 @@ def build_variants():
         return {"id": vid, "title": title, "why": why, "params": params}
 
     return [
-        variant("mtf_align", "daily and 4H agree",
-                "the rule as written: the daily decides the side, the 4H must agree"),
-        variant("mtf_align_long", "agree, long only", "the same, with the short side disabled",
+        variant("spec", "v2 as written",
+                "daily permits, 4H locates, 1H times, 4H structure stops"),
+        variant("short_off", "long only", "does the short side pay for its wicks?",
                 mtf_enable_short=0),
-        variant("mtf_4h", "4H decides", "daily no longer vetoes: the counter-trend branch of the design",
-                mtf_counter=1),
+        variant("scale_1h", "1H scale", "depth and stop on the 1H clock (experiment A+B)",
+                mtf_scale_1h=1),
+        variant("partial_1r", "bank at 1R", "instead of 2R (experiment C)",
+                mtf_partial_at_r=1.0),
+        variant("stop_only", "no partial", "no partial and no trail (experiment C, arm 3)",
+                mtf_partial_at_r=0),
     ]
 
 
@@ -86,7 +96,7 @@ def code_for(instrument: str) -> str:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Delphi VIII multi-timeframe, locally.")
     parser.add_argument("--symbols", default="BTC,ETH,SOL")
-    parser.add_argument("--variants", default="mtf_align")
+    parser.add_argument("--variants", default="spec")
     parser.add_argument("--list-variants", action="store_true")
     parser.add_argument("--params", default="", help='JSON overrides, e.g. \'{"mtf_risk_frac":0.01}\'')
     parser.add_argument("--start", default="2020-01-01")
@@ -125,9 +135,8 @@ def _render(rows) -> str:
         )
     lines += [
         "",
-        "`mtf_align` is the design as written. `mtf_4h` is the same entry with the",
-        "daily veto removed; if it is much better, the daily timeframe in this",
-        "design was decoration, and if it is much worse, the daily was the edge.",
+        "`spec` is the strategy. Every other row answers one question from section",
+        "14.2 of the spec; none of them is a candidate to ship.",
     ]
     return "\n".join(lines)
 
