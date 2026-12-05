@@ -19,6 +19,8 @@ question that the specification cannot answer by argument:
     scale_1h    depth and stop measured on the 1H clock instead (experiment A+B)
     partial_1r  bank half at 1R instead of 2R (experiment C)
     stop_only   no partial and no trail: stop or premise, nothing else (C, arm 3)
+    so_long     stop_only without the short side -- the two arms the first real
+                run said were worth combining
 
 A variant is a measurement, not a candidate. Only `spec` is the strategy.
 """
@@ -82,6 +84,10 @@ def build_variants():
                 mtf_partial_at_r=1.0),
         variant("stop_only", "no partial", "no partial and no trail (experiment C, arm 3)",
                 mtf_partial_at_r=0),
+        variant("so_long", "no partial, long only",
+                "the combination the diagnostics pointed at: let the premise run, "
+                "and do not pay for the short side's wicks",
+                mtf_partial_at_r=0, mtf_enable_short=0),
     ]
 
 
