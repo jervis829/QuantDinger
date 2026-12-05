@@ -224,3 +224,32 @@ def test_episodes_group_rebalances_into_one_bet(runner):
     assert metrics["avg_episode"] == pytest.approx(70.0 / 1000.0)
     assert len(metrics["trade_returns"]) == 4
     assert len(metrics["episode_returns"]) == 2
+
+
+def test_timing_drawdown_is_separated_from_beta(runner):
+    """A 0.2x book that loses 50% did not lose it to the asset.
+
+    At 0.2x exposure, holding through a 90% benchmark drawdown costs 18 points.
+    Anything beyond that is what the entries and exits cost, and that is the
+    number that decides whether a regime is avoiding crashes or repeatedly
+    buying failed rallies.
+    """
+    index = pd.date_range("2020-01-01", periods=4, freq="h")
+    frame = _ohlcv(index)
+    frame["close"] = [100.0, 50.0, 100.0, 50.0]      # -50% drawdown, flat overall
+    result = {
+        "equityCurve": [
+            {"time": index[0].isoformat(), "value": 1.0, "grossExposure": 0.2},
+            {"time": index[-1].isoformat(), "value": 0.8, "grossExposure": 0.2},
+        ],
+        "initialCapital": 10000.0,
+        "finalEquity": 8000.0,
+        "trades": [],
+    }
+
+    metrics = runner._metrics(result, frame)
+
+    assert metrics["exposure"] == pytest.approx(0.2)
+    assert metrics["bh_dd"] == pytest.approx(-0.5)
+    assert metrics["beta_dd"] == pytest.approx(-0.1)
+    assert metrics["timing_dd"] == pytest.approx(-0.2 - -0.1)

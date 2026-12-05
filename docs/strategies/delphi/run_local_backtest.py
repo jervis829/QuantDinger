@@ -848,6 +848,13 @@ def _metrics(result: dict, frame=None) -> dict:
         "buy_hold": buy_hold,
         "bh_dd": bake["max_dd"],
         "bh_calmar": bake["calmar"],
+        # A 0.2x book that draws down 50% did not lose that to the asset: at
+        # 0.2x, holding through the benchmark's worst drawdown costs 0.2 of it.
+        # The difference is what the entries and exits cost on top of beta, and
+        # it is the number that says whether a regime is avoiding crashes or
+        # merely buying failed rallies.
+        "beta_dd": bake["max_dd"] * avg_exposure,
+        "timing_dd": max_dd - bake["max_dd"] * avg_exposure,
         "excess": total_return - buy_hold,
         "exposure": avg_exposure,
         "in_market": in_market,
@@ -1055,10 +1062,14 @@ def _render(rows: list[dict], symbols: list[str], pooled: dict | None = None) ->
         "`b&h dd` and `b&h calmar` are the benchmark's own drawdown and Calmar over"
         " the same bars. A return column next to another return column is not a"
         " comparison; a Calmar column next to a Calmar column is.",
+        "`beta dd` is what that average exposure would have lost simply holding"
+        " through the benchmark's worst drawdown; `timing dd` is the rest -- what the"
+        " entries and exits cost beyond beta. When timing dd is far more negative than"
+        " beta dd, the drawdown came from buying failed rallies, not from the asset.",
         "",
-        "| variant | symbol | ret | max dd | calmar | buy & hold | b&h dd | b&h calmar | excess |"
-        " avg exposure | time in mkt | ret/exp | trades |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| variant | symbol | ret | max dd | beta dd | timing dd | calmar | buy & hold | b&h dd |"
+        " b&h calmar | excess | avg exposure | time in mkt | ret/exp | trades |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         # Return per unit of exposure is only meaningful when there is exposure
@@ -1066,9 +1077,10 @@ def _render(rows: list[dict], symbols: list[str], pooled: dict | None = None) ->
         # says nothing except "divided by almost zero".
         ratio = f"{row['ret_per_exposure']:+.1%}" if row["exposure"] >= 0.25 else "n/a"
         lines.append(
-            "| `{}` | {} | {:.2%} | {:.2%} | {:.2f} | {:.2%} | {:.2%} | {:.2f} | {:+.2%} |"
-            " {:.2f}x | {:.0%} | {} | {} |".format(
-                row["variant"], row["symbol"], row["return"], row["max_dd"], row["calmar"],
+            "| `{}` | {} | {:.2%} | {:.2%} | {:.2%} | {:.2%} | {:.2f} | {:.2%} | {:.2%} |"
+            " {:.2f} | {:+.2%} | {:.2f}x | {:.0%} | {} | {} |".format(
+                row["variant"], row["symbol"], row["return"], row["max_dd"],
+                row.get("beta_dd", 0.0), row.get("timing_dd", 0.0), row["calmar"],
                 row["buy_hold"], row.get("bh_dd", 0.0), row.get("bh_calmar", 0.0),
                 row["excess"], row["exposure"], row["in_market"], ratio,
                 int(row["closed_trades"]),
