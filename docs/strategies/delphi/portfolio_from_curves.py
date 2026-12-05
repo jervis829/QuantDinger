@@ -174,6 +174,19 @@ def wipeout_bar(values: list[float], scale: float) -> int | None:
     return None
 
 
+def sleeve_headroom(rho: float, ratio: float) -> tuple[float, float]:
+    """(floor, headroom) for the drawdown of an equal-weight book.
+
+    As the sleeve count grows, the book's drawdown converges to sqrt(rho) times
+    the average sleeve's, so the distance between where the book is and that
+    floor is everything more sleeves can still buy. Reporting the gap is more
+    honest than reporting "correlation is low, add more".
+    """
+    floor = (max(rho, 0.0)) ** 0.5
+    headroom = max(0.0, 1.0 - floor / ratio) if ratio > 0 else 0.0
+    return floor, headroom
+
+
 def max_drawdown(values: list[float]) -> float:
     peak = 0.0
     worst = 0.0
@@ -310,64 +323,32 @@ def main(argv=None) -> int:
     print(f"portfolio trough {portfolio_trough}")
     print(f"  {len(near)} of {len(per_sleeve)} sleeves bottom out within 90 days of it")
     clustered = len(near) * 4 >= len(per_sleeve) * 3
-    correlated = pairs and rho_mean >= 0.5
-    if clustered and correlated:
+    if clustered and rho_mean >= 0.5:
         print("  -> one bet: the sleeves move together and bottom out together.")
-        print("     Adding sleeves cannot cut this drawdown, because there is")
-        print("     nothing left to average against. Only a decision that says")
-        print("     'be in cash' for all of them at once would.")
     elif clustered:
         print("  -> the sleeves bottom out together but are not correlated day to")
-        print("     day: one shared crash, plus sleeve-specific noise. Averaging")
-        print("     narrows the noise, not the crash.")
-    elif correlated:
-        print("  -> the sleeves move together but bottom out at different times,")
-        print("     so the portfolio's drawdown is shallower than any one of them.")
+        print("     day: one shared crash, plus sleeve-specific noise.")
+    elif rho_mean >= 0.5:
+        print("  -> the sleeves move together but bottom out at different times.")
     else:
-        print("  -> different bets: low correlation and troughs that do not line")
-        print("     up. This is the case where more sleeves genuinely help.")
-    if args.scales.strip():
-        requested = []
-        for token in args.scales.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            try:
-                requested.append(float(token))
-            except ValueError:
-                raise SystemExit(f"--scales: {token!r} is not a number")
-        if requested:
-            print()
-            print("Size, not edge: the same book held larger. Calmar is a ratio, so it")
-            print("barely moves -- what moves is how much of it you can survive.")
-            print()
-            print("| scale | return | annualised | max dd | Calmar | verdict |")
-            print("|---|---|---|---|---|---|")
-            for scale in requested:
-                curve = scaled(values, scale)
-                wipe = wipeout_bar(values, scale)
-                scaled_dd = max_drawdown(curve)
-                scaled_ann = annualised(curve, hours)
-                scaled_calmar = (scaled_ann / abs(scaled_dd)) if scaled_dd < 0 else 0.0
-                if wipe is not None:
-                    verdict = f"wiped out at {times[wipe]}"
-                elif scaled_dd <= -0.8:
-                    verdict = "survivable on paper only"
-                elif scaled_dd <= -0.5:
-                    verdict = "most people stop here"
-                else:
-                    verdict = "ok"
-                print(f"| {scale:g}x | {curve[-1] - 1.0:+.2%} | {scaled_ann:+.2%} | "
-                      f"{scaled_dd:.2%} | {scaled_calmar:.2f} | {verdict} |")
-            print()
-            print("Read the drawdown column, not the Calmar column, across these rows.")
-            print("Calmar drifts up with size by construction: the drawdown is capped at")
-            print("-100% while the return is not, on a path that went up a lot. A row")
-            print("that looks better risk-adjusted is just a bigger bet, and -68% is a")
-            print("number you live through, not a number you average.")
-            print()
-            print("Funding, margin and the engine's own gross cap are not modelled, so a")
-            print("row above 1x is what the returns imply, not what this backtest ran.")
+        print("  -> low correlation and troughs that do not line up: this is what")
+        print("     diversification is supposed to look like.")
+
+    # The useful number is not whether more sleeves help in principle, but how
+    # much of the possible benefit is already banked. Equal weights converge to
+    # sqrt(rho) of the average sleeve's drawdown as the sleeve count grows, so
+    # the gap between here and that floor is all that adding sleeves can buy.
+    if pairs and mean_sleeve_dd < 0:
+        ratio = dd / mean_sleeve_dd
+        floor, headroom = sleeve_headroom(rho_mean, ratio)
+        print(f"     floor for any number of sleeves: sqrt(rho) = {floor:.2f}x"
+              f"   (this book: {ratio:.2f}x)")
+        print(f"     headroom left from adding sleeves: {headroom:.0%}")
+        if headroom >= 0.2:
+            print("  -> more sleeves are still worth adding.")
+        else:
+            print("  -> adding sleeves is finished. The remaining problem is not")
+            print("     diversification, and no number of tickers will fix it.")
 
     print()
     print("Read the portfolio Calmar against the best sleeve, not against the average:")

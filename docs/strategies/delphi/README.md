@@ -738,6 +738,16 @@ K→∞ 时这个比值收敛到 sqrt(ρ) = **0.63**。现在是 **0.70**。
 **再加多少个 sleeve，回撤最多再降 10%。** 分散这条路走到头了 —— 不是因为相关性
 高，而是因为 0.40 的相关性本身就把上限锁死在 0.63。
 
+工具现在直接把这两个数打出来，不再只给一句"相关性低就多加 sleeve"的定性建议
+（那句建议在 ρ=0.40 时是错的）：
+
+```
+     floor for any number of sleeves: sqrt(rho) = 0.63x   (this book: 0.70x)
+     headroom left from adding sleeves: 10%
+  -> adding sleeves is finished. The remaining problem is not
+     diversification, and no number of tickers will fix it.
+```
+
 #### 顺带一个重要的发现：这个策略的风险不是崩盘，是磨
 
 组合的最深回撤见底在 **2023-10-12** —— 那不是 LUNA、不是 FTX、不是 2022 年 11 月，

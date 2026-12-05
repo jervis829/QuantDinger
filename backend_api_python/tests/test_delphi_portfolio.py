@@ -110,3 +110,15 @@ def test_scaling_reports_where_a_bigger_book_runs_out(portfolio):
     assert portfolio.wipeout_bar(values, 1.0) is None
     assert portfolio.wipeout_bar(values, 2.0) is None   # -80%, survives
     assert portfolio.wipeout_bar(values, 2.5) == 1      # -100%, does not
+
+
+def test_headroom_measures_what_more_sleeves_could_still_buy(portfolio):
+    # the measured book: rho 0.40, drawdown ratio 0.70 -> floor 0.63, ~10% left
+    floor, headroom = portfolio.sleeve_headroom(0.40, 0.70)
+    assert floor == pytest.approx(0.6325, abs=1e-3)
+    assert headroom == pytest.approx(0.096, abs=2e-3)
+
+    # uncorrelated sleeves: nothing has been banked, the floor is zero
+    floor, headroom = portfolio.sleeve_headroom(0.0, 0.86)
+    assert floor == 0.0
+    assert headroom == pytest.approx(1.0)
