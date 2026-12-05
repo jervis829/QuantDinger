@@ -92,6 +92,24 @@ Services never read `g`; they call `require_tenant()`. Routes never compute
 permissions; they delegate. That split is what makes the same code usable from
 a worker with `bind_tenant_context(...)`.
 
+### Background jobs
+
+A job outlives the request that created it, and both execution paths (the local
+thread pool and the Celery worker) resume it with no tenant context. Rather than
+teach every runner to bind one, `agent_jobs.submit_job` records the active
+tenant id in the stored payload as `__tenantId` and wraps the runner in
+`job_tenant_scope(...)`. The Celery task applies the same wrapper, because it
+re-reads the row in a different process.
+
+Two rules follow from that:
+
+- A job that names a tenant either resolves it or fails loudly. A revoke that
+  happens while the job is queued must not silently widen the scope.
+- A job with no tenant (queued before this, or submitted outside a tenant
+  context) falls back to the submitter's personal tenant, and if even that
+  cannot be read it runs unbound - every scoped query inside the runner then
+  fails closed on its own.
+
 ## 6. Migration path
 
 | Step | Scope | State |
