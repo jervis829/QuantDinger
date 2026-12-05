@@ -188,3 +188,14 @@ def test_the_optional_tables_actually_reach_stdout(portfolio, tmp_path, capsys):
     assert "Read the drawdown column, not the Calmar column" in out
     assert "episodes deeper than" in out
     assert "bars below the high-water mark" in out
+
+
+def test_the_ceiling_is_the_sleeve_divided_by_the_correlation(portfolio):
+    # the two measured books: 0.48/sqrt(0.40) = 0.76 against 0.72 achieved,
+    # and 0.26/sqrt(0.41) = 0.41 against 0.42 achieved
+    assert portfolio.implied_ceiling(0.48, 0.40) == pytest.approx(0.759, abs=1e-3)
+    assert portfolio.implied_ceiling(0.26, 0.41) == pytest.approx(0.406, abs=1e-3)
+
+    # reading it backwards is the useful direction: to reach 1.0 the sleeves
+    # have to clear sqrt(rho), not the portfolio have to hold more tickers
+    assert portfolio.implied_ceiling(0.40 ** 0.5, 0.40) == pytest.approx(1.0)

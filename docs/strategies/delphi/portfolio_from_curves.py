@@ -174,6 +174,19 @@ def wipeout_bar(values: list[float], scale: float) -> int | None:
     return None
 
 
+def implied_ceiling(mean_calmar: float, rho: float) -> float:
+    """What the book's Calmar should be, from its sleeves and their correlation.
+
+    Calmar_p = ann_p / dd_p, and equal weights leave ann_p at the sleeve average
+    while pushing dd_p to sqrt(rho) of it. So the whole design collapses to one
+    line: portfolio Calmar = mean sleeve Calmar / sqrt(rho). Printing it next to
+    the measured number shows where the improvement has to come from -- a better
+    sleeve, not a better diet of sleeves.
+    """
+    floor = (max(rho, 0.0)) ** 0.5
+    return (mean_calmar / floor) if floor > 0 else 0.0
+
+
 def sleeve_headroom(rho: float, ratio: float) -> tuple[float, float]:
     """(floor, headroom) for the drawdown of an equal-weight book.
 
@@ -419,6 +432,11 @@ def main(argv=None) -> int:
         print(f"     floor for any number of sleeves: sqrt(rho) = {floor:.2f}x"
               f"   (this book: {ratio:.2f}x)")
         print(f"     headroom left from adding sleeves: {headroom:.0%}")
+        ceiling_calmar = implied_ceiling(mean_calmar, rho_mean)
+        print(f"     what the two numbers imply: mean sleeve {mean_calmar:.2f}"
+              f" / sqrt(rho) {floor:.2f} = {ceiling_calmar:.2f}, measured {calmar:.2f}")
+        print(f"     so a portfolio Calmar of 1.00 needs a sleeve at"
+              f" {floor:.2f} or better; the sleeves average {mean_calmar:.2f}")
         if headroom >= 0.2:
             print("  -> more sleeves are still worth adding.")
         else:
