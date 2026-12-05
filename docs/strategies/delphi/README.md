@@ -1060,3 +1060,87 @@ python docs/strategies/delphi/run_core_backtest.py \
 
 **不要在这个窗口上调 `core_target_vol` / `core_trail_atr_d`。** 它们的作用是
 定义风险预算，不是待拟合的参数；用同一段数据挑出来的值，下一次一定不成立。
+
+---
+
+## 十二、Delphi VIII：三周期级联（合约用，长多短空）
+
+上面整本书是**日线单周期、平均持仓数周**的形状——那是现货的形状。合约要的是
+**近的结构性止损 + 可控的每笔风险**，所以这一版换了入场尺度，不换目标。
+
+### 12.1 设计（逐字按需求实现）
+
+| 日线 | 4H | 1H | 动作 |
+|---|---|---|---|
+| 多 | 多 | 回踩企稳 | 做多 |
+| 多 | 空 | 回踩企稳 | **短空或不做** |
+| 空 | 多 | 回踩企稳 | **短多或不做** |
+| 空 | 空 | 回踩企稳 | 做空 |
+
+"或不做"不是含糊，它是这张表里唯一没被数据回答过的格子，所以**两种读法都实现**：
+
+- `mtf_counter 0`（`mtf_align`）：日线说了算，方向不一致的格子**不做**。这是文字版。
+- `mtf_counter 1`（`mtf_4h`）：4H 说了算，日线不否决。逆势格子照做。
+
+两边都跑，让回测挑，而不是我替他挑。
+
+**"回踩企稳"的可执行定义**（`mtf_pullback_atr 0.5`）：
+
+- 多头：价格在 1H EMA20 之上，且当前这根的高点距离**上一个摆动低点**已回撤 ≥ 0.5 ATR
+  → 视为回踩过；当根收在 EMA20 上方 → 企稳 → 下一根开盘买入。
+- 空头镜像。
+
+**止损**：回踩区间的极值再外扩 `mtf_stop_buffer_atr 0.3` 个 ATR，即"最低点再往下面一点"。
+止损距离被夹在 `[0.3, 3.0] ATR`：太近会被噪声打掉（成本占比失控），太远就退化成现货
+（这正是上一版被否掉的原因）。**离场只有一种：收盘穿越止损**；另外方向消失（bias 没了）
+也算一种，两者在 `exits` 列里分开计数（`mtf_stop` / `mtf_bias`）。
+
+**仓位**由止损距离反推，不是固定手数：
+
+```
+notional = equity × mtf_risk_frac / stop_distance_pct
+```
+
+`mtf_risk_frac 0.005` 就是"1000U 本金、每笔最多亏 5U"。止损 1% → 名义 50% 权益；
+止损 2% → 25%；止损 4% → 12.5%。再乘总敞口上限 `mtf_max_gross 1.0`（超了记 `gross_capped`）。
+这就是 §6b 那个不等式 `d < 1/L` 在代码里的样子：**杠杆不设，止损距离设。**
+
+### 12.2 跑法
+
+```bash
+cd ~/quantdinger-src && source .venv-backtest/bin/activate
+export SAFE_EXEC_ALLOW_NO_LANDLOCK=1
+
+# 三种读法 × 八个标的，一次跑完
+python docs/strategies/delphi/run_mtf_backtest.py \
+  --symbols BTC,ETH,SOL,BNB,XRP,LTC,LINK,DOT \
+  --variants mtf_align,mtf_align_long,mtf_4h \
+  --start 2020-01-01 --end 2026-07-01 --no-curves
+
+python docs/strategies/delphi/run_mtf_backtest.py --list-variants   # 看三种读法
+```
+
+单跑一个标的、看每一笔的进出场理由：
+
+```bash
+python docs/strategies/delphi/run_mtf_backtest.py --symbols BTC \
+  --variants mtf_align --diagnose --params '{"mtf_risk_frac":0.01}'
+```
+
+### 12.3 判据（先写死，再看结果）
+
+1. **`t episode` ≥ 2.0**（pooled，八个标的合起来）。这是唯一躲不掉的判据：
+   每笔的收益必须大到不像噪声，否则 40 个 episode 的漂亮曲线一文不值。
+2. **平均 episode > 0 且 ≥ 6/8 标的为正。**
+3. **`mtf_align` 对 `mtf_4h`**：如果去掉日线否决之后变好，说明日线是装饰；
+   如果变差，说明日线是边缘。这一条不改策略，只改我们对它的描述。
+4. **对 Delphi VII 同标的的 Calmar**：不用赢，但要知道是哪一个家族更强。
+
+**我现在的预判（写在这里以便被打脸）：** 8 个里 4–6 个为正，pooled `t` 在 1 附近——
+也就是又一个"看着像、但不够确定"的结果。理由：`mtf_stop` 占离场的 ~70%，
+说明这套设计的胜负几乎全部由"止损放得对不对"决定，而止损位置是结构定的、不是拟合的，
+这既是它的优点（不会过拟合）也是它的弱点（赚不赚钱取决于市场给不给连续性）。
+
+**不要在这个窗口上调 `mtf_pullback_atr` / `mtf_stop_buffer_atr` / `mtf_risk_frac`。**
+前两个定义"什么算回踩"，第三个定义风险预算——都是设定，不是待拟合参数。
+跑完只看上面四条。
