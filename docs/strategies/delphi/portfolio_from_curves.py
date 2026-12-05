@@ -187,6 +187,60 @@ def sleeve_headroom(rho: float, ratio: float) -> tuple[float, float]:
     return floor, headroom
 
 
+def drawdown_episodes(values: list[float]) -> list[tuple[int, int, int | None, float]]:
+    """One entry per peak-to-recovery run: (peak, trough, recovery or None, depth).
+
+    A drawdown is a period, not a number. How many periods, how deep, and how
+    long they last decide whether a person actually holds the book, so the
+    episodes are listed rather than reduced to a single worst case.
+    """
+    episodes = []
+    peak_value = values[0] if values else 0.0
+    peak_at = 0
+    trough_at = 0
+    worst = 0.0
+    in_drawdown = False
+    for i, value in enumerate(values):
+        if value >= peak_value:
+            if in_drawdown:
+                episodes.append((peak_at, trough_at, i, worst))
+            peak_value, peak_at = value, i
+            trough_at, worst, in_drawdown = i, 0.0, False
+        else:
+            in_drawdown = True
+            depth = value / peak_value - 1.0
+            if depth < worst:
+                worst, trough_at = depth, i
+    if in_drawdown:
+        episodes.append((peak_at, trough_at, None, worst))
+    return episodes
+
+
+def time_underwater(values: list[float]) -> float:
+    """Share of bars spent below a previous high."""
+    if not values:
+        return 0.0
+    peak = values[0]
+    count = 0
+    for value in values:
+        peak = max(peak, value)
+        if value < peak:
+            count += 1
+    return count / len(values)
+
+
+def worst_rolling(values: list[float], bars: int) -> float:
+    """Worst return over any `bars`-long window, which is what a bad quarter feels like."""
+    if bars <= 0 or len(values) <= bars:
+        return 0.0
+    worst = 0.0
+    for i in range(bars, len(values)):
+        base = values[i - bars]
+        if base > 0:
+            worst = min(worst, values[i] / base - 1.0)
+    return worst
+
+
 def max_drawdown(values: list[float]) -> float:
     peak = 0.0
     worst = 0.0
@@ -204,14 +258,15 @@ def annualised(values: list[float], hours: float) -> float:
     return (values[-1] / values[0]) ** (1.0 / years) - 1.0 if years > 0 else 0.0
 
 
-def span_hours(times: list[str]) -> float:
+def parse_time(value: str):
     from datetime import datetime
 
-    def parse(value: str) -> datetime:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
+
+def span_hours(times: list[str]) -> float:
     try:
-        return (parse(times[-1]) - parse(times[0])).total_seconds() / 3600.0
+        return (parse_time(times[-1]) - parse_time(times[0])).total_seconds() / 3600.0
     except (ValueError, IndexError):
         return 0.0
 
@@ -221,6 +276,11 @@ def main(argv=None) -> int:
     parser.add_argument("--curve-dir", default=str(HERE / "out" / "core_curves"))
     parser.add_argument("--variant", default="core_long_only")
     parser.add_argument("--symbols", default="", help="comma separated; default is every curve found")
+    parser.add_argument(
+        "--pain",
+        action="store_true",
+        help="report the drawdown episodes and the worst rolling windows, not just the deepest one",
+    )
     parser.add_argument(
         "--scales",
         default="",
@@ -269,11 +329,9 @@ def main(argv=None) -> int:
 
     per_sleeve = []
     sleeve_trough_at = {}
-    sleeve_values_by_name = {}
     for name, series in sorted(curves.items()):
         sleeve_times = [t for t in times if t in series]
         sleeve_values = [series[t] for t in sleeve_times]
-        sleeve_values_by_name[name] = sleeve_values
         sleeve_hours = span_hours(sleeve_times)
         sleeve_total = sleeve_values[-1] / sleeve_values[0] - 1.0
         sleeve_dd = max_drawdown(sleeve_values)
@@ -312,13 +370,11 @@ def main(argv=None) -> int:
     print(f"drawdowns  mean sleeve {mean_sleeve_dd:.2%}   portfolio {dd:.2%}   "
           f"(ratio {dd / mean_sleeve_dd:.2f}x)" if mean_sleeve_dd < 0 else "")
 
-    from datetime import datetime, timedelta
-
-    def parse(value: str) -> datetime:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    from datetime import timedelta
 
     window = timedelta(days=90)
-    near = [name for name, at in sleeve_trough_at.items() if abs(parse(at) - parse(portfolio_trough)) <= window]
+    near = [name for name, at in sleeve_trough_at.items()
+            if abs(parse_time(at) - parse_time(portfolio_trough)) <= window]
     print()
     print(f"portfolio trough {portfolio_trough}")
     print(f"  {len(near)} of {len(per_sleeve)} sleeves bottom out within 90 days of it")
@@ -349,6 +405,80 @@ def main(argv=None) -> int:
         else:
             print("  -> adding sleeves is finished. The remaining problem is not")
             print("     diversification, and no number of tickers will fix it.")
+
+    if args.pain:
+        episodes = drawdown_episodes(values)
+        print()
+        print("What the drawdown cost in time, which is the part that decides")
+        print("whether you keep holding it:")
+        print()
+        for threshold in (0.10, 0.20, 0.30, 0.40):
+            deeper = [ep for ep in episodes if ep[3] <= -threshold]
+            if not deeper:
+                continue
+            depths = sorted(ep[3] for ep in deeper)
+            print(f"  episodes deeper than {-threshold:>4.0%}: {len(deeper):>2}"
+                  f"   median depth {depths[len(depths) // 2]:.2%}")
+        recovered = [ep for ep in episodes if ep[2] is not None]
+        if recovered:
+            lengths = sorted(
+                (parse_time(times[ep[2]]) - parse_time(times[ep[0]])).total_seconds() / 86400.0
+                for ep in recovered
+            )
+            print(f"  peak to recovery: median {lengths[len(lengths) // 2]:.0f} days, "
+                  f"longest {lengths[-1]:.0f} days")
+        open_episodes = [ep for ep in episodes if ep[2] is None]
+        if open_episodes:
+            print(f"  still under water from {times[open_episodes[-1][0]]} "
+                  f"at {open_episodes[-1][3]:.2%}")
+        print(f"  bars below the high-water mark: {time_underwater(values):.0%}")
+        for days in (30, 90, 180):
+            worst = worst_rolling(values, int(days * 24))
+            if worst < 0:
+                print(f"  worst {days:>3}-day window: {worst:.2%}")
+
+    if args.scales.strip():
+        requested = []
+        for token in args.scales.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                requested.append(float(token))
+            except ValueError:
+                raise SystemExit(f"--scales: {token!r} is not a number")
+        if requested:
+            print()
+            print("Size, not edge: the same book held larger. Calmar is a ratio, so it")
+            print("barely moves -- what moves is how much of it you can survive.")
+            print()
+            print("| scale | return | annualised | max dd | Calmar | verdict |")
+            print("|---|---|---|---|---|---|")
+            for scale in requested:
+                curve = scaled(values, scale)
+                wipe = wipeout_bar(values, scale)
+                scaled_dd = max_drawdown(curve)
+                scaled_ann = annualised(curve, hours)
+                scaled_calmar = (scaled_ann / abs(scaled_dd)) if scaled_dd < 0 else 0.0
+                if wipe is not None:
+                    verdict = f"wiped out at {times[wipe]}"
+                elif scaled_dd <= -0.8:
+                    verdict = "survivable on paper only"
+                elif scaled_dd <= -0.5:
+                    verdict = "most people stop here"
+                else:
+                    verdict = "ok"
+                print(f"| {scale:g}x | {curve[-1] - 1.0:+.2%} | {scaled_ann:+.2%} | "
+                      f"{scaled_dd:.2%} | {scaled_calmar:.2f} | {verdict} |")
+            print()
+            print("Read the drawdown column, not the Calmar column, across these rows.")
+            print("Calmar drifts up with size by construction: the drawdown is capped at")
+            print("-100% while the return is not, on a path that went up a lot. A row")
+            print("that looks better risk-adjusted is just a bigger bet, and -68% is a")
+            print("number you live through, not a number you average.")
+            print()
+            print("Funding, margin and the engine's own gross cap are not modelled, so a")
+            print("row above 1x is what the returns imply, not what this backtest ran.")
 
     print()
     print("Read the portfolio Calmar against the best sleeve, not against the average:")

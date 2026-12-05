@@ -122,3 +122,52 @@ def test_headroom_measures_what_more_sleeves_could_still_buy(portfolio):
     floor, headroom = portfolio.sleeve_headroom(0.0, 0.86)
     assert floor == 0.0
     assert headroom == pytest.approx(1.0)
+
+
+def test_drawdown_episodes_are_periods_not_one_number(portfolio):
+    episodes = portfolio.drawdown_episodes([1.0, 0.9, 1.0, 1.2, 0.6, 1.2])
+
+    assert len(episodes) == 2
+    assert episodes[0] == (0, 1, 2, pytest.approx(-0.1))
+    # the second peak is 1.2 at bar 3, the trough 0.6 at bar 4, recovered at 5
+    assert episodes[1][0] == 3 and episodes[1][1] == 4 and episodes[1][2] == 5
+    assert episodes[1][3] == pytest.approx(-0.5)
+
+
+def test_a_drawdown_that_never_recovered_is_marked_open(portfolio):
+    episodes = portfolio.drawdown_episodes([1.0, 0.8, 0.9])
+    assert episodes == [(0, 1, None, pytest.approx(-0.2))]
+
+
+def test_time_underwater_counts_bars_below_a_previous_high(portfolio):
+    assert portfolio.time_underwater([1.0, 0.9, 1.0, 1.2]) == pytest.approx(0.25)
+    assert portfolio.time_underwater([1.0, 1.1, 1.2]) == 0.0
+
+
+def test_worst_rolling_window_is_what_a_bad_year_feels_like(portfolio):
+    assert portfolio.worst_rolling([1.0, 1.0, 0.5], 1) == pytest.approx(-0.5)
+    assert portfolio.worst_rolling([1.0, 1.2, 1.4], 2) == 0.0
+
+
+def _write_curves(directory, series):
+    directory.mkdir(parents=True, exist_ok=True)
+    for symbol, values in series.items():
+        with (directory / f"core_long_only_{symbol}.csv").open("w", encoding="utf-8") as fh:
+            fh.write("time,value\n")
+            for hour, value in enumerate(values):
+                day = 1 + hour // 24
+                fh.write(f"2021-01-{day:02d}T{hour % 24:02d}:00:00Z,{value * 1000}\n")
+
+
+def test_the_optional_tables_actually_reach_stdout(portfolio, tmp_path, capsys):
+    # the flags were once parsed while their reporting block had been deleted,
+    # so the command ran, printed nothing extra and looked fine. Check the text.
+    _write_curves(tmp_path, {"AAA": [1.0, 1.1, 0.8, 1.2], "BBB": [1.0, 0.9, 0.7, 0.95]})
+
+    portfolio.main(["--curve-dir", str(tmp_path), "--scales", "2", "--pain"])
+    out = capsys.readouterr().out
+
+    assert "| 2x |" in out
+    assert "Read the drawdown column, not the Calmar column" in out
+    assert "episodes deeper than" in out
+    assert "bars below the high-water mark" in out
