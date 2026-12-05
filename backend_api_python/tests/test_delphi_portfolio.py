@@ -68,3 +68,27 @@ def test_max_drawdown_is_measured_from_the_peak(portfolio):
     assert portfolio.max_drawdown([1.0, 1.5, 3.0]) == pytest.approx(0.0)
     # a sleeve that only ever falls draws down from its first bar, not from a peak
     assert portfolio.max_drawdown([1.0, 0.25]) == pytest.approx(-0.75)
+
+
+def test_correlation_is_one_for_a_series_with_itself(portfolio):
+    series = [0.01, -0.02, 0.03, 0.0, -0.01]
+    assert portfolio.correlation(series, series) == pytest.approx(1.0)
+    assert portfolio.correlation(series, [-x for x in series]) == pytest.approx(-1.0)
+
+
+def test_correlation_is_zero_when_a_sleeve_never_moved(portfolio):
+    # a sleeve in cash the whole time has no variance; correlation with it is
+    # undefined, and 0.0 is the reading that says "it neither helped nor hurt"
+    assert portfolio.correlation([0.0, 0.0, 0.0], [0.01, -0.02, 0.03]) == 0.0
+
+
+def test_flat_bars_are_zero_returns_not_gaps(portfolio):
+    # a sleeve that sits at its entry value while the other trades must line up
+    # bar for bar, otherwise the average silently compares different clocks
+    assert portfolio.per_bar_returns([1.0, 1.0, 2.0]) == pytest.approx([0.0, 0.0, 1.0])
+
+
+def test_trough_index_finds_the_deepest_fall(portfolio):
+    values = [1.0, 1.2, 0.9, 1.1, 0.66, 1.3]
+    peak_at, trough_at = portfolio.trough_index(values)
+    assert (peak_at, trough_at) == (1, 4)

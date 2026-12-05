@@ -24,10 +24,23 @@ What it deliberately does not do
     produce weights that describe 2020-2026 and nothing else.
 *   No rebalancing between sleeves. Rebalancing is a second decision with its
     own parameter; take it only once there is evidence it matters.
-*   
+
 The windows are intersected: a sleeve that starts later is simply absent before
 its first bar, and combining is restricted to the bars where every sleeve
 exists, so no sleeve is credited with returns it did not have.
+
+It also prints why the drawdown did or did not fall
+---------------------------------------------------
+A portfolio of K sleeves is supposed to cut risk by roughly sqrt(K). Whether it
+does depends on one number -- how correlated the sleeves are -- and on one
+shape: whether their worst drawdowns happen at the same time. Both are printed,
+because "the drawdown barely moved" and "the drawdown halved" are the same
+sentence until you know whether the sleeves were one bet or sixteen.
+
+Correlations here are computed over every shared bar, flat bars included: a
+sleeve sitting in cash has a zero return and a zero covariance, and that is
+exactly the diversification being measured. Correlating only the bars where
+both sleeves were long would flatter the portfolio by hiding its cash.
 """
 
 from __future__ import annotations
@@ -81,6 +94,58 @@ def combine(curves: dict[str, dict[str, float]]) -> dict[str, float]:
         t: sum(values[i] for values in normalised.values()) / count
         for i, t in enumerate(ordered)
     }
+
+
+def per_bar_returns(values: list[float]) -> list[float]:
+    """Simple returns between adjacent bars; flat bars are zeros, not gaps."""
+    out = [0.0]
+    for i in range(1, len(values)):
+        previous = values[i - 1]
+        out.append((values[i] / previous - 1.0) if previous > 0 else 0.0)
+    return out
+
+
+def correlation(a: list[float], b: list[float]) -> float:
+    """Pearson correlation; 0.0 when either side has no variance."""
+    n = min(len(a), len(b))
+    if n < 2:
+        return 0.0
+    mean_a = sum(a[:n]) / n
+    mean_b = sum(b[:n]) / n
+    cov = sum((a[i] - mean_a) * (b[i] - mean_b) for i in range(n))
+    var_a = sum((x - mean_a) ** 2 for x in a[:n])
+    var_b = sum((x - mean_b) ** 2 for x in b[:n])
+    if var_a <= 0 or var_b <= 0:
+        return 0.0
+    return cov / (var_a * var_b) ** 0.5
+
+
+def pairwise_correlations(curves: dict[str, dict[str, float]], times: list[str]) -> list[tuple[str, str, float]]:
+    """Every sleeve pair's correlation over the shared bars."""
+    series = {name: per_bar_returns([s[t] for t in times]) for name, s in curves.items()}
+    out = []
+    names = sorted(series)
+    for i, left in enumerate(names):
+        for right in names[i + 1:]:
+            out.append((left, right, correlation(series[left], series[right])))
+    return out
+
+
+def trough_index(values: list[float]) -> tuple[int, int]:
+    """(peak bar, trough bar) of the deepest peak-to-trough fall."""
+    peak_value = values[0] if values else 0.0
+    peak_at = 0
+    worst = 0.0
+    worst_at = 0
+    worst_peak_at = 0
+    for i, value in enumerate(values):
+        if value > peak_value:
+            peak_value, peak_at = value, i
+        if peak_value > 0:
+            drawdown = value / peak_value - 1.0
+            if drawdown < worst:
+                worst, worst_at, worst_peak_at = drawdown, i, peak_at
+    return worst_peak_at, worst_at
 
 
 def max_drawdown(values: list[float]) -> float:
@@ -159,13 +224,17 @@ def main(argv=None) -> int:
     print(f"| portfolio (equal weight, no rebalance) | {total:+.2%} | {ann:+.2%} | {dd:.2%} | {calmar:.2f} |")
 
     per_sleeve = []
+    sleeve_trough_at = {}
+    sleeve_values_by_name = {}
     for name, series in sorted(curves.items()):
-        series_times = [t for t in times if t in series]
-        sleeve_values = [series[t] for t in series_times]
-        sleeve_hours = span_hours(series_times)
+        sleeve_times = [t for t in times if t in series]
+        sleeve_values = [series[t] for t in sleeve_times]
+        sleeve_values_by_name[name] = sleeve_values
+        sleeve_hours = span_hours(sleeve_times)
         sleeve_total = sleeve_values[-1] / sleeve_values[0] - 1.0
         sleeve_dd = max_drawdown(sleeve_values)
         sleeve_ann = annualised(sleeve_values, sleeve_hours)
+        sleeve_trough_at[name] = sleeve_times[trough_index(sleeve_values)[1]]
         per_sleeve.append(
             (name, sleeve_total, sleeve_ann, sleeve_dd,
              (sleeve_ann / abs(sleeve_dd)) if sleeve_dd < 0 else 0.0)
@@ -175,10 +244,57 @@ def main(argv=None) -> int:
 
     mean_calmar = sum(row[4] for row in per_sleeve) / len(per_sleeve)
     best_calmar = max(row[4] for row in per_sleeve)
+    beaten = sum(1 for row in per_sleeve if row[4] < calmar)
     print()
     print(f"mean sleeve Calmar {mean_calmar:.2f}   best sleeve {best_calmar:.2f}   portfolio {calmar:.2f}")
     if mean_calmar > 0:
         print(f"diversification gain over the average sleeve: {calmar / mean_calmar:.2f}x")
+    print(f"the portfolio beats {beaten} of {len(per_sleeve)} sleeves on Calmar "
+          "without knowing which would win")
+
+    # --- why the drawdown did or did not fall -----------------------------
+    pairs = pairwise_correlations(curves, times)
+    if pairs:
+        rho_mean = sum(row[2] for row in pairs) / len(pairs)
+        rho_lo = min(pairs, key=lambda row: row[2])
+        rho_hi = max(pairs, key=lambda row: row[2])
+        print()
+        print(f"pairwise correlation of sleeve returns  mean {rho_mean:+.2f}")
+        print(f"  least  {rho_lo[0]}/{rho_lo[1]} {rho_lo[2]:+.2f}   "
+              f"most {rho_hi[0]}/{rho_hi[1]} {rho_hi[2]:+.2f}")
+
+    mean_sleeve_dd = sum(row[3] for row in per_sleeve) / len(per_sleeve)
+    portfolio_trough = times[trough_index(values)[1]]
+    print(f"drawdowns  mean sleeve {mean_sleeve_dd:.2%}   portfolio {dd:.2%}   "
+          f"(ratio {dd / mean_sleeve_dd:.2f}x)" if mean_sleeve_dd < 0 else "")
+
+    from datetime import datetime, timedelta
+
+    def parse(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    window = timedelta(days=90)
+    near = [name for name, at in sleeve_trough_at.items() if abs(parse(at) - parse(portfolio_trough)) <= window]
+    print()
+    print(f"portfolio trough {portfolio_trough}")
+    print(f"  {len(near)} of {len(per_sleeve)} sleeves bottom out within 90 days of it")
+    clustered = len(near) * 4 >= len(per_sleeve) * 3
+    correlated = pairs and rho_mean >= 0.5
+    if clustered and correlated:
+        print("  -> one bet: the sleeves move together and bottom out together.")
+        print("     Adding sleeves cannot cut this drawdown, because there is")
+        print("     nothing left to average against. Only a decision that says")
+        print("     'be in cash' for all of them at once would.")
+    elif clustered:
+        print("  -> the sleeves bottom out together but are not correlated day to")
+        print("     day: one shared crash, plus sleeve-specific noise. Averaging")
+        print("     narrows the noise, not the crash.")
+    elif correlated:
+        print("  -> the sleeves move together but bottom out at different times,")
+        print("     so the portfolio's drawdown is shallower than any one of them.")
+    else:
+        print("  -> different bets: low correlation and troughs that do not line")
+        print("     up. This is the case where more sleeves genuinely help.")
     print()
     print("Read the portfolio Calmar against the best sleeve, not against the average:")
     print("picking the best asset in advance is not something anyone can do, and the")
