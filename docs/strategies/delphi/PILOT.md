@@ -5,36 +5,45 @@
 
 ---
 
-## 一、先回答一个问题：这个尺寸下能不能下单
+## 一、尺寸规则（按你说的：每单带止损，风险定仓）
 
-在 1000U 上，**交易所的最小下单额和策略想下的单是同一个量级**，所以先算再跑：
-
-```bash
-python docs/strategies/delphi/pilot_preflight.py \
-  --rules docs/strategies/delphi/pilot_rules.example.json \
-  --symbols BTC,ETH,SOL,LINK,XRP,DOT --equity 1000 --sleeves 3
+```
+名义 = 本金 × 每笔风险 ÷ 止损距离
 ```
 
-（`pilot_rules.example.json` 里的规格是**示例值**，要用你交易所合约信息页的真实数字替换。）
+`杠杆` 不参与这个式子——它只决定保证金占用，不决定风险。
+`最小下单额` 也不是约束：止损越近，名义越大。100U、5% 风险、4% 止损 = 125U 名义，
+**六个标的全部下得了单，包括 BTC**。
 
-1000U / 3 份 = 每份 333U，目标名义 61.7U：
+```bash
+# 100U 也能做
+python docs/strategies/delphi/pilot_preflight.py \
+  --rules docs/strategies/delphi/pilot_rules.example.json \
+  --symbols BTC,ETH,SOL,LINK,XRP,DOT --equity 100 --sleeves 3 --risk 0.05 --stop-pct 0.04
 
-| 标的 | 实际名义 | 颗粒度误差 | 一张单的风险 | 占本份 | 判定 |
-|---|---|---|---|---|---|
-| BTC | 110.00U | 78% | 33.0U | **9.9%** | **COARSE** |
-| ETH | 60.00U | 3% | 18.0U | 5.4% | OK |
-| SOL | 61.50U | 0% | 18.5U | 5.5% | OK |
-| LINK | 61.60U | 0% | 18.5U | 5.5% | OK |
-| XRP | 60.00U | 3% | 18.0U | 5.4% | OK |
-| DOT | 61.50U | 0% | 18.5U | 5.5% | OK |
+# pilot 实际用的参数（见下）
+python docs/strategies/delphi/pilot_preflight.py \
+  --rules docs/strategies/delphi/pilot_rules.example.json \
+  --symbols BTC,ETH,SOL,LINK,XRP,DOT --equity 1000 --sleeves 3 --risk 0.0035 --stop-pct 0.04
+```
 
-**BTC 排除**：一张单就是 110U，是最小单的 1.8 倍目标尺寸，光进场就把 9.9% 的这一份押上去。
-这不是策略问题，是 110k 的价格 × 0.001 的最小张数。
+（`pilot_rules.example.json` 里是**示例值**，要用你交易所的真实规格替换。）
 
-**选定 3 个：LINK、XRP、SOL**（都通过 preflight，日线波动够，流动性够）。
-换标的时先跑一遍 preflight，`NO` 的直接去掉。
+### pilot 的三个数字
 
----
+| 参数 | 值 | 理由 |
+|---|---|---|
+| 止损 | **4% 固定**（`core_hard_stop_atr_d = 0.8`） | 已测：7/8 标的为正、`t episode` 2.3、回撤几乎不变 |
+| 每笔风险 | **0.35%** | 这本书自身的风险水平，对应实测最大回撤 −30% |
+| 名义 | 1000 × 0.35% ÷ 4% = **87.5U** | 3 个 sleeve 同时在场 ≈ 262U ≈ 0.26x 杠杆 |
+
+`--risk 0.0035` 的结果：除 BTC 颗粒度 26%（一张单 110U）外全部 OK。
+**BTC 可以留**——它一张单只带 4.40U 风险，等于 0.44% 本金，仍在预算内。
+
+**为什么不按 5% 跑**：不是下不了单，是这两本书历史上都连亏过 70–85 个 R，
+5% × 85 = 4 倍本金。要跑到 5%，得先有与它匹配的回撤容忍度，那是另一件事。
+
+**杠杆上限**：`L < 1 / (止损距离 + 0.5%)`。4% 止损 → 22x 是理论极限，pilot 用 ≤5x。
 
 ## 二、必须先认清的一件事：三个月只会产生约 3 笔交易
 

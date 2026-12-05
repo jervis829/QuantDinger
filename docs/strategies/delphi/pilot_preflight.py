@@ -55,7 +55,7 @@ def floor_to_step(quantity: float, step: float) -> float:
     return float((Decimal(str(quantity)) / Decimal(str(step))).to_integral_value(rounding=ROUND_FLOOR) * Decimal(str(step)))
 
 
-def check_symbol(name, rule, sleeve_equity, exposure, stop_pct):
+def check_symbol(name, rule, target, sleeve_equity, stop_pct):
     price = float(rule.get("price") or 0.0)
     min_amount = float(rule.get("min_amount") or 0.0)
     step = float(rule.get("amount_step") or 0.0)
@@ -63,7 +63,6 @@ def check_symbol(name, rule, sleeve_equity, exposure, stop_pct):
     if price <= 0:
         return {"symbol": name, "verdict": "NO", "reason": "no price in the rules snapshot"}
 
-    target = sleeve_equity * exposure
     qty_target = target / price
     qty = floor_to_step(qty_target, step)
 
@@ -145,7 +144,11 @@ def main(argv=None):
     parser.add_argument("--symbols", default="", help="subset to check (default: all in the file)")
     parser.add_argument("--equity", type=float, default=1000.0)
     parser.add_argument("--sleeves", type=int, default=3)
-    parser.add_argument("--exposure", type=float, default=DEFAULT_EXPOSURE)
+    parser.add_argument("--exposure", type=float, default=DEFAULT_EXPOSURE,
+                        help="vol-target mode: mean gross exposure per sleeve")
+    parser.add_argument("--risk", type=float, default=0.0,
+                        help="fixed-risk mode: fraction of TOTAL equity a stop may cost "
+                             "(overrides --exposure, and is the mode the sizing rule uses)")
     parser.add_argument("--stop-pct", type=float, default=DEFAULT_STOP)
     args = parser.parse_args(argv)
 
@@ -158,8 +161,17 @@ def main(argv=None):
         raise SystemExit(f"no rules for {missing}; the snapshot has {sorted(rules)}")
 
     sleeve = args.equity / max(1, args.sleeves)
-    rows = [check_symbol(sym, rules[sym], sleeve, args.exposure, args.stop_pct) for sym in wanted]
-    print(render(rows, args.equity, args.sleeves, args.exposure, args.stop_pct))
+    if args.risk > 0.0:
+        # Fixed-risk sizing: what one stop costs is the constant, so the notional
+        # is risk / stop distance -- and it does not depend on how many sleeves
+        # there are, because each sleeve risks the same slice of the account.
+        target = args.equity * args.risk / max(args.stop_pct, 1e-9)
+        exposure = target / sleeve
+    else:
+        target = sleeve * args.exposure
+        exposure = args.exposure
+    rows = [check_symbol(sym, rules[sym], target, sleeve, args.stop_pct) for sym in wanted]
+    print(render(rows, args.equity, args.sleeves, exposure, args.stop_pct))
     return 0 if all(r["verdict"] != "NO" for r in rows) else 1
 
 
