@@ -148,6 +148,32 @@ def trough_index(values: list[float]) -> tuple[int, int]:
     return worst_peak_at, worst_at
 
 
+def scaled(values: list[float], scale: float) -> list[float]:
+    """The same book held at `scale` times the size, from the per-bar returns.
+
+    Multiplying the return series is not the same as multiplying the equity:
+    the second one invents compounding that never happened. This recomputes the
+    curve bar by bar, so the drawdown of a 3x book is the drawdown a 3x book
+    would have had.
+    """
+    out = [1.0]
+    for i in range(1, len(values)):
+        previous = values[i - 1]
+        r = (values[i] / previous - 1.0) if previous > 0 else 0.0
+        out.append(out[-1] * (1.0 + scale * r))
+    return out
+
+
+def wipeout_bar(values: list[float], scale: float) -> int | None:
+    """First bar whose loss, at this scale, takes the account to zero or below."""
+    for i in range(1, len(values)):
+        previous = values[i - 1]
+        r = (values[i] / previous - 1.0) if previous > 0 else 0.0
+        if 1.0 + scale * r <= 0.0:
+            return i
+    return None
+
+
 def max_drawdown(values: list[float]) -> float:
     peak = 0.0
     worst = 0.0
@@ -182,6 +208,11 @@ def main(argv=None) -> int:
     parser.add_argument("--curve-dir", default=str(HERE / "out" / "core_curves"))
     parser.add_argument("--variant", default="core_long_only")
     parser.add_argument("--symbols", default="", help="comma separated; default is every curve found")
+    parser.add_argument(
+        "--scales",
+        default="",
+        help="comma separated position sizes to report, e.g. 0.5,1,2,3; empty skips the table",
+    )
     args = parser.parse_args(argv)
 
     directory = Path(args.curve_dir)
@@ -295,6 +326,43 @@ def main(argv=None) -> int:
     else:
         print("  -> different bets: low correlation and troughs that do not line")
         print("     up. This is the case where more sleeves genuinely help.")
+    if args.scales.strip():
+        requested = []
+        for token in args.scales.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            try:
+                requested.append(float(token))
+            except ValueError:
+                raise SystemExit(f"--scales: {token!r} is not a number")
+        if requested:
+            print()
+            print("Size, not edge: the same book held larger. Calmar is a ratio, so it")
+            print("barely moves -- what moves is how much of it you can survive.")
+            print()
+            print("| scale | return | annualised | max dd | Calmar | verdict |")
+            print("|---|---|---|---|---|---|")
+            for scale in requested:
+                curve = scaled(values, scale)
+                wipe = wipeout_bar(values, scale)
+                scaled_dd = max_drawdown(curve)
+                scaled_ann = annualised(curve, hours)
+                scaled_calmar = (scaled_ann / abs(scaled_dd)) if scaled_dd < 0 else 0.0
+                if wipe is not None:
+                    verdict = f"wiped out at {times[wipe]}"
+                elif scaled_dd <= -0.8:
+                    verdict = "survivable on paper only"
+                elif scaled_dd <= -0.5:
+                    verdict = "most people stop here"
+                else:
+                    verdict = "ok"
+                print(f"| {scale:g}x | {curve[-1] - 1.0:+.2%} | {scaled_ann:+.2%} | "
+                      f"{scaled_dd:.2%} | {scaled_calmar:.2f} | {verdict} |")
+            print()
+            print("Funding, margin and the engine's own gross cap are not modelled, so a")
+            print("row above 1x is what the returns imply, not what this backtest ran.")
+
     print()
     print("Read the portfolio Calmar against the best sleeve, not against the average:")
     print("picking the best asset in advance is not something anyone can do, and the")

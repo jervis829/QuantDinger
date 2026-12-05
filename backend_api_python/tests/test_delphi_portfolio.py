@@ -92,3 +92,21 @@ def test_trough_index_finds_the_deepest_fall(portfolio):
     values = [1.0, 1.2, 0.9, 1.1, 0.66, 1.3]
     peak_at, trough_at = portfolio.trough_index(values)
     assert (peak_at, trough_at) == (1, 4)
+
+
+def test_scaling_rebuilds_the_curve_bar_by_bar(portfolio):
+    values = [1.0, 1.1, 0.99, 1.4]
+
+    # 1x must reproduce the input exactly: the returns are what is being scaled,
+    # so the identity is the check that the compounding is right
+    assert portfolio.scaled(values, 1.0) == pytest.approx(values)
+    # 2x loses twice the -10% bar, so it is worse than twice the final gain
+    assert portfolio.scaled(values, 2.0) == pytest.approx([1.0, 1.2, 0.96, 1.755151515])
+
+
+def test_scaling_reports_where_a_bigger_book_runs_out(portfolio):
+    values = [1.0, 0.6, 1.5]      # one -40% bar
+
+    assert portfolio.wipeout_bar(values, 1.0) is None
+    assert portfolio.wipeout_bar(values, 2.0) is None   # -80%, survives
+    assert portfolio.wipeout_bar(values, 2.5) == 1      # -100%, does not
