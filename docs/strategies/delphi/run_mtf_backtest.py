@@ -10,13 +10,15 @@ produced by the same machinery.
     python docs/strategies/delphi/run_mtf_backtest.py --symbols BTC,ETH
     python docs/strategies/delphi/run_mtf_backtest.py --list-variants
 
-The three variants are the three readings of the alignment table, and the point
-of running all three is that the design itself says "或不做" -- whether a
-counter-trend combination is tradeable is a question, not a preference.
+The counter-trend cells (daily up with 4H down, and the mirror) were decided
+against: they are the only branch that can plausibly drag a 40% win rate under
+30%, and the daily agreeing is the cheapest filter available. They stay in the
+runner as a counterfactual, because "the daily is decoration" is a claim the
+data can settle and a preference cannot.
 
-    mtf_align       daily and 4H must agree          (the design's written rule)
-    mtf_align_long  the same, long side only         (shorts off)
-    mtf_4h          the 4H decides, the daily only vetoes nothing
+    mtf_align       daily and 4H must agree          (the decision: run this)
+    mtf_align_long  the same, long side only         (does the short side pay?)
+    mtf_4h          the 4H decides, the daily vetoes nothing   (counterfactual)
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ BASE = {
     "mtf_min_stop_atr": 0.3,
     "mtf_max_stop_atr": 3.0,
     "mtf_risk_frac": 0.005,
+    "mtf_partial_at_r": 1.0,
+    "mtf_partial_frac": 0.5,
     "mtf_max_gross": 1.0,
     "mtf_atr_period": 24,
     "mtf_cooldown_bars": 12,

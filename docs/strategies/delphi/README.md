@@ -1092,8 +1092,20 @@ python docs/strategies/delphi/run_core_backtest.py \
 
 **止损**：回踩区间的极值再外扩 `mtf_stop_buffer_atr 0.3` 个 ATR，即"最低点再往下面一点"。
 止损距离被夹在 `[0.3, 3.0] ATR`：太近会被噪声打掉（成本占比失控），太远就退化成现货
-（这正是上一版被否掉的原因）。**离场只有一种：收盘穿越止损**；另外方向消失（bias 没了）
-也算一种，两者在 `exits` 列里分开计数（`mtf_stop` / `mtf_bias`）。
+（这正是上一版被否掉的原因）。### 12.1b 离场：四条，顺序固定
+
+| 顺序 | 规则 | 为什么 |
+|---|---|---|
+| 1 | 收盘穿越止损 → 全平（`mtf_stop`） | 这是入场位置的唯一理由 |
+| 2 | 日线或 4H 不再同向 → 全平（`mtf_bias`） | 前提没了但止损没碰，这才是最常见的死法 |
+| 3 | 到 **+1R** → 平 `mtf_partial_frac`（一半），余下止损移到成本价（`mtf_partial`） | 把"赢的那一半"变成现实：先落袋，再让它跑 |
+| 4 | 之后跟踪最近一个**已确认**的 4H 摆动（低点 −0.3 ATR），只收紧不放松 | 用结构离场，不用百分比 |
+
++1R **之前**止损不动。这是刻意的：上一版把移动止损压紧过（`core_trail_atr_d 0.4`），
+八个标的全部变差，不要重跑。
+
+为什么必须有第 3、4 条：1R 的结构止损 + 没有离场规则 = 用 1R 的风险去博不到 1R 的收益。
+40% 胜率下，扣掉 0.14% 往返成本，这个形状**必然亏**。右尾不是优化项，是这个设计成立的条件。
 
 **仓位**由止损距离反推，不是固定手数：
 
@@ -1111,7 +1123,7 @@ notional = equity × mtf_risk_frac / stop_distance_pct
 cd ~/quantdinger-src && source .venv-backtest/bin/activate
 export SAFE_EXEC_ALLOW_NO_LANDLOCK=1
 
-# 三种读法 × 八个标的，一次跑完
+# 主读法 + 两个对照（mtf_align 是策略，其余两个是诊断）
 python docs/strategies/delphi/run_mtf_backtest.py \
   --symbols BTC,ETH,SOL,BNB,XRP,LTC,LINK,DOT \
   --variants mtf_align,mtf_align_long,mtf_4h \
@@ -1133,8 +1145,11 @@ python docs/strategies/delphi/run_mtf_backtest.py --symbols BTC \
    每笔的收益必须大到不像噪声，否则 40 个 episode 的漂亮曲线一文不值。
 2. **平均 episode > 0 且 ≥ 6/8 标的为正。**
 3. **`mtf_align` 对 `mtf_4h`**：如果去掉日线否决之后变好，说明日线是装饰；
-   如果变差，说明日线是边缘。这一条不改策略，只改我们对它的描述。
-4. **对 Delphi VII 同标的的 Calmar**：不用赢，但要知道是哪一个家族更强。
+   如果变差，说明日线是边缘。**这一条不改策略**（逆势格子已经决定不做），
+   它只决定我们怎么描述这个策略，以及下一轮还算不算得上"过滤器"。
+4. **分批有没有用**：看 `exits` 列里 `mtf_partial` 的占比，以及平均 episode 相对
+   不分批的变化。如果分批之后平均 episode 反而变小，说明 1R 就减仓砍掉了右尾。
+5. **对 Delphi VII 同标的的 Calmar**：不用赢，但要知道是哪一个家族更强。
 
 **我现在的预判（写在这里以便被打脸）：** 8 个里 4–6 个为正，pooled `t` 在 1 附近——
 也就是又一个"看着像、但不够确定"的结果。理由：`mtf_stop` 占离场的 ~70%，

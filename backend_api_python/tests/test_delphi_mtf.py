@@ -32,6 +32,9 @@ PARAMS = {
     "mtf_fast": 20,
     "mtf_slow": 50,
     "mtf_risk_frac": 0.005,
+    "mtf_partial_at_r": 1.0,
+    "mtf_partial_frac": 0.5,
+    "mtf_stop_buffer_atr": 0.3,
     "mtf_max_gross": 1.0,
     "mtf_min_day_bars": 18,
 }
@@ -44,6 +47,10 @@ def _state(mtf):
         "d_ema_fast": 0.0,
         "d_ema_slow": 0.0,
         "h4_closes": [],
+        "h4_highs": [],
+        "h4_lows": [],
+        "h4_swing_low": 0.0,
+        "h4_swing_high": 0.0,
         "h4_ema_fast": 0.0,
         "h4_ema_slow": 0.0,
         "h4_high": 0.0,
@@ -115,3 +122,82 @@ def test_a_missing_equity_or_stop_sizes_to_nothing(mtf):
     assert mtf._size(0.0, 100.0, 2.0, PARAMS, state) == 0.0
     assert mtf._size(10000.0, 100.0, 0.0, PARAMS, state) == 0.0
     assert mtf._size(10000.0, 0.0, 2.0, PARAMS, state) == 0.0
+
+
+# ---------------------------------------------------------------- the open trade
+def _open_state(mtf, side="long", entry=100.0, stop=98.0):
+    state = _state(mtf)
+    state.update({
+        "side": side,
+        "entry_px": entry,
+        "stop_px": stop,
+        "r_dist": abs(entry - stop),
+        "partial_done": False,
+    })
+    state["diag"].update({"partials": 0, "trail_raises": 0, "orders": 0})
+    return state
+
+
+def test_a_swing_is_only_confirmed_by_the_bar_after_it(mtf):
+    state = _state(mtf)
+    state["h4_lows"] = [100.0, 95.0]
+    state["h4_highs"] = [105.0, 104.0]
+    mtf._scan_swings(state)
+    assert state["h4_swing_low"] == 0.0        # 95 might still be the low
+
+    state["h4_lows"] = [100.0, 95.0, 97.0]     # 95 is lower than both neighbours
+    state["h4_highs"] = [105.0, 104.0, 106.0]
+    mtf._scan_swings(state)
+    assert state["h4_swing_low"] == 95.0
+    assert state["h4_swing_high"] == 0.0       # 104 was not a high
+
+
+def test_r_progress_is_measured_from_the_risk_the_trade_took(mtf):
+    state = _open_state(mtf, "long", 100.0, 98.0)
+    assert mtf._r_progress(state, "long", 100.0) == pytest.approx(0.0)
+    assert mtf._r_progress(state, "long", 102.0) == pytest.approx(1.0)
+
+    short = _open_state(mtf, "short", 100.0, 102.0)
+    assert mtf._r_progress(short, "short", 98.0) == pytest.approx(1.0)
+
+
+def test_the_stop_only_ever_ratchets_toward_the_trade(mtf):
+    state = _open_state(mtf, "long", 100.0, 98.0)
+    state["h4_swing_low"] = 101.0
+    mtf._trail_stop(state, "long", 1.0, PARAMS)
+    assert state["stop_px"] == pytest.approx(100.7)     # 101 - 0.3 ATR
+
+    state["h4_swing_low"] = 96.0                        # structure fell away
+    mtf._trail_stop(state, "long", 1.0, PARAMS)
+    assert state["stop_px"] == pytest.approx(100.7)     # the stop does not follow it down
+    assert state["diag"]["trail_raises"] == 1
+
+
+def test_half_is_banked_at_one_r_and_the_rest_goes_to_break_even(mtf, monkeypatch):
+    state = _open_state(mtf, "long", 100.0, 98.0)
+    placed = []
+    monkeypatch.setattr(mtf, "order_target", lambda symbol, qty, **kw: placed.append((qty, kw)), raising=False)
+    monkeypatch.setattr(mtf, "get_position", lambda symbol: type("P", (), {"amount": 40.0})(), raising=False)
+
+    # not yet at 1R: nothing happens
+    assert mtf._bank_half(state, PARAMS, "BTC", "long", 101.9) is False
+    assert placed == []
+
+    assert mtf._bank_half(state, PARAMS, "BTC", "long", 102.0) is True
+    assert placed[0][0] == pytest.approx(20.0)          # half left on
+    assert placed[0][1]["reason"] == "mtf_partial"
+    assert state["stop_px"] == pytest.approx(100.0)     # break-even, not the old stop
+    assert state["partial_done"] is True
+
+    # and it never banks twice
+    assert mtf._bank_half(state, PARAMS, "BTC", "long", 110.0) is False
+    assert len(placed) == 1
+
+
+def test_break_even_never_loosens_a_stop_that_is_already_tighter(mtf, monkeypatch):
+    state = _open_state(mtf, "long", 100.0, 98.0)
+    state["stop_px"] = 100.5
+    monkeypatch.setattr(mtf, "order_target", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mtf, "get_position", lambda symbol: type("P", (), {"amount": 10.0})(), raising=False)
+    mtf._bank_half(state, PARAMS, "BTC", "long", 102.0)
+    assert state["stop_px"] == pytest.approx(100.5)
