@@ -360,6 +360,12 @@ def main(argv=None) -> int:
                 print(f"| {scale:g}x | {curve[-1] - 1.0:+.2%} | {scaled_ann:+.2%} | "
                       f"{scaled_dd:.2%} | {scaled_calmar:.2f} | {verdict} |")
             print()
+            print("Read the drawdown column, not the Calmar column, across these rows.")
+            print("Calmar drifts up with size by construction: the drawdown is capped at")
+            print("-100% while the return is not, on a path that went up a lot. A row")
+            print("that looks better risk-adjusted is just a bigger bet, and -68% is a")
+            print("number you live through, not a number you average.")
+            print()
             print("Funding, margin and the engine's own gross cap are not modelled, so a")
             print("row above 1x is what the returns imply, not what this backtest ran.")
 
