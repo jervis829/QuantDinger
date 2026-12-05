@@ -47,6 +47,40 @@ from pathlib import Path
 
 DEFAULT_EXPOSURE = 0.185   # the daily book's mean gross exposure, from its own backtest
 DEFAULT_STOP = 0.30        # its ATR trail width in price terms, used only for the risk column
+MAINTENANCE_MARGIN = 0.005  # roughly what every venue holds back; check yours
+
+
+def liquidation_distance(leverage: float, maintenance: float = MAINTENANCE_MARGIN) -> float:
+    """How far price can move against an isolated position before it is closed.
+
+    Isolated margin of M with leverage L buys M*L of notional; the position is
+    gone when the loss reaches the margin, i.e. after 1/L of price movement, less
+    the maintenance margin the venue keeps.
+    """
+    if leverage <= 0:
+        return 0.0
+    return max(0.0, 1.0 / leverage - maintenance)
+
+
+def max_safe_leverage(stop_pct: float, maintenance: float = MAINTENANCE_MARGIN) -> float:
+    """The leverage at which liquidation and the stop coincide.
+
+    Above this the stop never fires -- the exchange closes the position first,
+    at a price nobody chose, possibly through insurance. That is a different
+    event from a stop-out, so it gets its own number rather than a footnote.
+    """
+    if stop_pct <= 0:
+        return float("inf")
+    return 1.0 / (stop_pct + maintenance)
+
+
+def risk_fraction(margin_pct: float, leverage: float, stop_pct: float) -> float:
+    """What one stopped-out position costs, as a fraction of the account.
+
+    Isolated margin does not set the risk by itself: risk = margin x leverage x
+    stop. Two very different readings of "5% per position" follow from it.
+    """
+    return margin_pct * leverage * stop_pct
 
 
 def floor_to_step(quantity: float, step: float) -> float:
@@ -146,6 +180,10 @@ def main(argv=None):
     parser.add_argument("--sleeves", type=int, default=3)
     parser.add_argument("--exposure", type=float, default=DEFAULT_EXPOSURE,
                         help="vol-target mode: mean gross exposure per sleeve")
+    parser.add_argument("--margin", type=float, default=0.0,
+                        help="isolated-margin mode: fraction of equity posted per position")
+    parser.add_argument("--leverage", type=float, default=1.0,
+                        help="leverage used with --margin (isolated)")
     parser.add_argument("--risk", type=float, default=0.0,
                         help="fixed-risk mode: fraction of TOTAL equity a stop may cost "
                              "(overrides --exposure, and is the mode the sizing rule uses)")
@@ -161,7 +199,18 @@ def main(argv=None):
         raise SystemExit(f"no rules for {missing}; the snapshot has {sorted(rules)}")
 
     sleeve = args.equity / max(1, args.sleeves)
-    if args.risk > 0.0:
+    if args.margin > 0.0:
+        target = args.equity * args.margin * args.leverage
+        exposure = target / sleeve
+        per_trade_risk = args.margin * args.leverage * args.stop_pct
+        print(f"[margin] 逐仓 {args.margin:.1%} × 杠杆 {args.leverage:g}x = 名义 {target:,.2f}U/笔")
+        print(f"[margin] 每笔风险 {per_trade_risk:.2%} × 85R ≈ 最大回撤 {per_trade_risk * 85:.0%}")
+        print(f"[margin] 强平距离 {liquidation_distance(args.leverage):.2%} vs 止损 {args.stop_pct:.2%} "
+              f"→ {'**强平先于止损**' if args.stop_pct >= liquidation_distance(args.leverage) else '止损先到，安全'}")
+        print(f"[margin] 止损能活下来的杠杆上限 {max_safe_leverage(args.stop_pct):.1f}x；"
+              f"留一倍余量建议 ≤ {max_safe_leverage(args.stop_pct) / 2:.1f}x")
+        print()
+    elif args.risk > 0.0:
         # Fixed-risk sizing: what one stop costs is the constant, so the notional
         # is risk / stop distance -- and it does not depend on how many sleeves
         # there are, because each sleeve risks the same slice of the account.
