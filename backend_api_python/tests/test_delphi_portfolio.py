@@ -1,0 +1,70 @@
+"""Tests for combining per-symbol equity curves into a portfolio.
+
+The combining rule is two sentences long -- normalise each sleeve to 1 at the
+first shared bar, then average -- and both sentences are choices that would be
+silent if they were wrong. A sleeve that starts later must not be credited with
+returns it never had, and "equal weight" must mean equal weight after
+normalisation, not equal starting capital in dollars.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+DELPHI = Path(__file__).resolve().parents[2] / "docs" / "strategies" / "delphi"
+
+
+@pytest.fixture(scope="module")
+def portfolio():
+    spec = importlib.util.spec_from_file_location(
+        "portfolio_from_curves_under_test", DELPHI / "portfolio_from_curves.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["portfolio_from_curves_under_test"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_combine_averages_normalised_sleeves(portfolio):
+    curves = {
+        "A": {"t1": 100.0, "t2": 200.0},     # doubles
+        "B": {"t1": 500.0, "t2": 450.0},     # -10%
+    }
+
+    combined = portfolio.combine(curves)
+
+    # equal weight after normalisation: (2.0 + 0.9) / 2, not weighted by the
+    # arbitrary starting balances the sleeves happened to have
+    assert combined["t1"] == pytest.approx(1.0)
+    assert combined["t2"] == pytest.approx(1.45)
+
+
+def test_combine_only_uses_bars_every_sleeve_has(portfolio):
+    curves = {
+        "A": {"t1": 1.0, "t2": 2.0, "t3": 3.0},
+        "B": {"t2": 1.0, "t3": 2.0},
+    }
+
+    combined = portfolio.combine(curves)
+
+    # t1 is dropped: crediting A's first-bar jump to the whole portfolio would
+    # be inventing a return for a portfolio that was not yet invested
+    assert sorted(combined) == ["t2", "t3"]
+    assert combined["t2"] == pytest.approx(1.0)
+    # A: 2.0 -> 3.0 is +50% from t2; B: 1.0 -> 2.0 is +100%; equal weights -> 1.75
+    assert combined["t3"] == pytest.approx(1.75)
+
+
+def test_combine_returns_nothing_without_overlap(portfolio):
+    assert portfolio.combine({"A": {"t1": 1.0}, "B": {"t2": 1.0}}) == {}
+
+
+def test_max_drawdown_is_measured_from_the_peak(portfolio):
+    assert portfolio.max_drawdown([1.0, 2.0, 1.0]) == pytest.approx(-0.5)
+    assert portfolio.max_drawdown([1.0, 1.5, 3.0]) == pytest.approx(0.0)
+    # a sleeve that only ever falls draws down from its first bar, not from a peak
+    assert portfolio.max_drawdown([1.0, 0.25]) == pytest.approx(-0.75)

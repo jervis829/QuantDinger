@@ -245,6 +245,10 @@ def parse_args(argv=None):
         help='JSON overrides applied to every chosen variant, e.g. --params \'{"core_regime":"macd"}\'',
     )
     parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument(
+        "--no-curves", action="store_true",
+        help="do not write per-symbol equity curves (portfolio_from_curves.py reads them)",
+    )
     parser.add_argument("--confined", action="store_true")
     parser.add_argument("--initial-capital", type=float, default=10000.0)
     parser.add_argument("--commission", type=float, default=0.0005)
@@ -319,6 +323,21 @@ def main(argv=None) -> int:
             started = time.time()
             result = harness.run_one(code, instrument, frames[base], variant["params"], args)
             metrics = harness._metrics(result, frames[base])
+            if not args.no_curves:
+                # One file per (variant, symbol). Portfolio construction is the
+                # one lever left that is not parameter fitting, and it needs the
+                # curves, not the summary rows.
+                curve_dir = out_dir / "core_curves"
+                curve_dir.mkdir(parents=True, exist_ok=True)
+                with (curve_dir / f"{variant['id']}_{base}.csv").open(
+                    "w", newline="", encoding="utf-8"
+                ) as fh:
+                    writer = csv.writer(fh)
+                    writer.writerow(["time", "value"])
+                    for point in result.get("equityCurve") or []:
+                        if isinstance(point, dict):
+                            writer.writerow([point.get("time"), point.get("value")])
+
             bucket = pooled.setdefault(variant["id"], {"trades": [], "episodes": []})
             bucket["trades"].extend(metrics.pop("trade_returns", []))
             bucket["episodes"].extend(metrics.pop("episode_returns", []))
