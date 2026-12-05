@@ -216,17 +216,36 @@ def drawdown_episodes(values: list[float]) -> list[tuple[int, int, int | None, f
     return episodes
 
 
-def time_underwater(values: list[float]) -> float:
-    """Share of bars spent below a previous high."""
+def underwater_share(values: list[float]) -> tuple[float, float]:
+    """(share of all bars below a previous high, share of the bars that moved).
+
+    The first number is inflated by cash: a flat bar can never be a new high, so
+    a book that is in the market a fifth of the time reads as "99% under water"
+    while it is mostly just idle. The second number divides out the flat bars
+    and is the one that describes the experience.
+    """
     if not values:
-        return 0.0
+        return 0.0, 0.0
     peak = values[0]
-    count = 0
-    for value in values:
+    below = 0
+    moved = 0
+    moved_below = 0
+    for i, value in enumerate(values):
         peak = max(peak, value)
         if value < peak:
-            count += 1
-    return count / len(values)
+            below += 1
+        if i and value != values[i - 1]:
+            moved += 1
+            if value < peak:
+                moved_below += 1
+    return below / len(values), (moved_below / moved) if moved else 0.0
+
+
+def episode_days(times: list[str], episode) -> float:
+    """Peak to recovery in days; an open episode ends at the last bar."""
+    peak_at, _, recovered_at, _ = episode
+    end = recovered_at if recovered_at is not None else len(times) - 1
+    return (parse_time(times[end]) - parse_time(times[peak_at])).total_seconds() / 86400.0
 
 
 def worst_rolling(values: list[float], bars: int) -> float:
@@ -412,26 +431,30 @@ def main(argv=None) -> int:
         print("What the drawdown cost in time, which is the part that decides")
         print("whether you keep holding it:")
         print()
-        for threshold in (0.10, 0.20, 0.30, 0.40):
+        for threshold in (0.10, 0.20, 0.30):
             deeper = [ep for ep in episodes if ep[3] <= -threshold]
             if not deeper:
                 continue
             depths = sorted(ep[3] for ep in deeper)
             print(f"  episodes deeper than {-threshold:>4.0%}: {len(deeper):>2}"
                   f"   median depth {depths[len(depths) // 2]:.2%}")
-        recovered = [ep for ep in episodes if ep[2] is not None]
-        if recovered:
-            lengths = sorted(
-                (parse_time(times[ep[2]]) - parse_time(times[ep[0]])).total_seconds() / 86400.0
-                for ep in recovered
-            )
-            print(f"  peak to recovery: median {lengths[len(lengths) // 2]:.0f} days, "
-                  f"longest {lengths[-1]:.0f} days")
-        open_episodes = [ep for ep in episodes if ep[2] is None]
-        if open_episodes:
-            print(f"  still under water from {times[open_episodes[-1][0]]} "
-                  f"at {open_episodes[-1][3]:.2%}")
-        print(f"  bars below the high-water mark: {time_underwater(values):.0%}")
+        if episodes:
+            deepest = min(episodes, key=lambda ep: ep[3])
+            covered = (f"back above that peak after {episode_days(times, deepest):.0f} days"
+                       if deepest[2] is not None else "never got back above it")
+            print(f"  deepest: {deepest[3]:.2%} from {times[deepest[0]][:10]}"
+                  f" to {times[deepest[1]][:10]}, {covered}")
+            deep = [ep for ep in episodes if ep[3] <= -0.10]
+            if deep:
+                lengths = sorted(episode_days(times, ep) for ep in deep)
+                print(f"  episodes deeper than -10% lasted {lengths[0]:.0f} to "
+                      f"{lengths[-1]:.0f} days, median {lengths[len(lengths) // 2]:.0f}")
+            longest = max(episodes, key=lambda ep: episode_days(times, ep))
+            print(f"  longest time under water: {episode_days(times, longest):.0f} days,"
+                  f" from {times[longest[0]][:10]} at {longest[3]:.2%}")
+        share_all, share_moved = underwater_share(values)
+        print(f"  bars below the high-water mark: {share_all:.0%} of all bars,"
+              f" {share_moved:.0%} of the ones that moved")
         for days in (30, 90, 180):
             worst = worst_rolling(values, int(days * 24))
             if worst < 0:

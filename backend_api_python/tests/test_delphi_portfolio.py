@@ -139,9 +139,26 @@ def test_a_drawdown_that_never_recovered_is_marked_open(portfolio):
     assert episodes == [(0, 1, None, pytest.approx(-0.2))]
 
 
-def test_time_underwater_counts_bars_below_a_previous_high(portfolio):
-    assert portfolio.time_underwater([1.0, 0.9, 1.0, 1.2]) == pytest.approx(0.25)
-    assert portfolio.time_underwater([1.0, 1.1, 1.2]) == 0.0
+def test_underwater_share_separates_cash_from_pain(portfolio):
+    # 1.0, 0.9, 1.0, 1.2: one bar of four is below a previous high
+    assert portfolio.underwater_share([1.0, 0.9, 1.0, 1.2])[0] == pytest.approx(0.25)
+    assert portfolio.underwater_share([1.0, 1.1, 1.2]) == pytest.approx((0.0, 0.0))
+
+    # a book that sits flat after a fall must not read as "always under water":
+    # 5 of 7 bars are below the high, but only 1 of the 2 bars that moved is
+    share_all, share_moved = portfolio.underwater_share([1.0, 0.9, 0.9, 0.9, 0.9, 0.9, 1.0])
+    assert share_all == pytest.approx(5 / 7)
+    assert share_moved == pytest.approx(0.5)
+
+
+def test_episode_days_runs_from_peak_to_recovery(portfolio):
+    times = [f"2021-01-{day:02d}T00:00:00Z" for day in (1, 5, 9, 20)]
+    closed = portfolio.drawdown_episodes([1.0, 0.8, 0.9, 1.05])[0]
+    assert portfolio.episode_days(times, closed) == pytest.approx(19.0)
+
+    opened = portfolio.drawdown_episodes([1.0, 0.8, 0.9])[0]
+    assert opened[2] is None
+    assert portfolio.episode_days(times[:3], opened) == pytest.approx(8.0)
 
 
 def test_worst_rolling_window_is_what_a_bad_year_feels_like(portfolio):
