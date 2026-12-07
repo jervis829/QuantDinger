@@ -1,0 +1,9 @@
+{
+  "_comment": "EXAMPLE VALUES ONLY -- copy the real ones from your exchange's contract info. Key order matters: min_amount is in base units, min_notional in quote (USDT).",
+  "BTC": {"price": 110000, "min_amount": 0.001, "amount_step": 0.001, "min_notional": 100, "price_tick": 0.1},
+  "ETH": {"price": 4000, "min_amount": 0.001, "amount_step": 0.001, "min_notional": 20, "price_tick": 0.01},
+  "SOL": {"price": 150, "min_amount": 0.01, "amount_step": 0.01, "min_notional": 5, "price_tick": 0.01},
+  "LINK": {"price": 20, "min_amount": 0.01, "amount_step": 0.01, "min_notional": 5, "price_tick": 0.001},
+  "XRP": {"price": 2.5, "min_amount": 1, "amount_step": 1, "min_notional": 5, "price_tick": 0.0001},
+  "DOT": {"price": 5, "min_amount": 0.1, "amount_step": 0.1, "min_notional": 5, "price_tick": 0.001}
+}

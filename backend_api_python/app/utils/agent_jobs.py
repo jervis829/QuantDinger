@@ -27,6 +27,7 @@ import traceback
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
@@ -39,6 +40,73 @@ logger = get_logger(__name__)
 
 class JobCancelledError(RuntimeError):
     """Stop a cooperative background runner after its persisted cancellation."""
+
+
+# Internal payload key carrying the tenant a job was submitted under. It is
+# persisted with the row because the Celery path re-reads the job in another
+# process, where no request context survives.
+TENANT_PAYLOAD_KEY = "__tenantId"
+
+
+def _submitted_tenant_id() -> Optional[int]:
+    """Active tenant at submit time, or ``None`` when nothing is bound."""
+    try:
+        from app.tenancy.context import current_tenant_id
+
+        return current_tenant_id()
+    except Exception:  # pragma: no cover - context lookup must never block a job
+        return None
+
+
+@contextmanager
+def job_tenant_scope(user_id: int, request_payload: Any) -> Iterator[None]:
+    """Bind the tenant a persisted job was submitted under.
+
+    A job outlives the request that created it. The thread pool and Celery both
+    resume it with no tenant context, so a runner that touches a tenant-scoped
+    service fails closed with ``tenant.context_required`` even though the user
+    who submitted it had a perfectly good tenant. ``__tenantId`` travels in the
+    stored payload to close that gap; a job predating this carries none and
+    falls back to the submitter's personal tenant.
+
+    Binding happens here, around the whole runner, because the runners call
+    services whose predicates are resolved lazily at query time.
+    """
+    from app.tenancy.context import bind_row_tenant, bind_tenant_context, worker_context
+
+    raw = None
+    if isinstance(request_payload, dict):
+        raw = request_payload.get(TENANT_PAYLOAD_KEY)
+    try:
+        tenant_id = int(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        tenant_id = None
+
+    if tenant_id:
+        # The row names a tenant: either it resolves or the job fails loudly.
+        # A stale id (membership revoked while queued) must not silently fall
+        # back to a wider scope.
+        with bind_row_tenant(int(user_id), tenant_id):
+            yield
+        return
+
+    # Jobs queued before this fix carry no tenant, and a worker may run before
+    # the submitter's personal tenant can be read. Run unbound rather than
+    # guessing: every tenant-scoped query the runner makes still fails closed.
+    try:
+        context = worker_context(int(user_id), None)
+    except Exception:
+        context = None
+    if context is None:
+        logger.warning(
+            "agent job has no resolvable tenant (user=%s); running unbound",
+            user_id,
+        )
+        yield
+        return
+    with bind_tenant_context(context):
+        yield
+
 
 
 # Per-job in-process event buffer (monotonic seq → event dict).
@@ -112,6 +180,7 @@ def submit_job(
             if existing:
                 saved = _request_dict(existing)
                 saved.pop("__billing", None)
+                saved.pop(TENANT_PAYLOAD_KEY, None)
                 if saved != request_payload:
                     raise BillingError("IDEMPOTENCY_CONFLICT", status=409)
                 db.commit()
@@ -120,6 +189,9 @@ def submit_job(
         if kind == "backtest":
             request_payload["__billing"] = get_billing_service().consume_in_transaction(
                 cur, int(user_id), "backtest", f"agent-backtest:{job_id}")
+        submitted_tenant_id = _submitted_tenant_id()
+        if submitted_tenant_id:
+            request_payload[TENANT_PAYLOAD_KEY] = int(submitted_tenant_id)
         cur.execute(
             """
             INSERT INTO qd_agent_jobs
@@ -147,16 +219,17 @@ def submit_job(
         # before the runner publishes its first real progress update.
         _publish_progress(job_id, {"phase": "running", "ts": time.time()})
         try:
-            if accepts_progress:
-                def _on_progress(snapshot: Any) -> None:
-                    if is_job_cancelled(job_id):
-                        raise JobCancelledError("JOB_CANCELLED")
-                    if not isinstance(snapshot, dict):
-                        snapshot = {"value": snapshot}
-                    _publish_progress(job_id, snapshot)
-                result = runner(request_payload, _on_progress)
-            else:
-                result = runner(request_payload)
+            with job_tenant_scope(int(user_id), request_payload):
+                if accepts_progress:
+                    def _on_progress(snapshot: Any) -> None:
+                        if is_job_cancelled(job_id):
+                            raise JobCancelledError("JOB_CANCELLED")
+                        if not isinstance(snapshot, dict):
+                            snapshot = {"value": snapshot}
+                        _publish_progress(job_id, snapshot)
+                    result = runner(request_payload, _on_progress)
+                else:
+                    result = runner(request_payload)
             if _set_result(job_id, result):
                 _publish_progress(job_id, {"phase": "succeeded", "ts": time.time()}, terminal=True)
             else:

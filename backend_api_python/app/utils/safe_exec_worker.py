@@ -22,6 +22,14 @@ from typing import Any
 
 
 _ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
+# Must match app.utils.safe_exec.ALLOW_NO_MEMORY_LIMIT_ENV. The worker is
+# exec'd with a fresh environment, so this key is the only channel by which the
+# operator's acceptance of an uncapped worker reaches the process that decides
+# whether to refuse.
+_ALLOW_NO_MEMORY_LIMIT_ENV = "SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT"
+# seccomp is a Linux-only facility; macOS and Windows have no equivalent that a
+# Python process can install. Same opt-out shape as the other two.
+_ALLOW_NO_SECCOMP_ENV = "SAFE_EXEC_ALLOW_NO_SECCOMP"
 _TYPE_KEY = "__quantdinger_sandbox_type__"
 _STRATEGY_TYPE_KEY = "__quantdinger_strategy_type__"
 _DEFAULT_OUTPUT_LIMIT = 32 * 1024 * 1024
@@ -83,6 +91,36 @@ def _allow_no_landlock() -> bool:
     }
 
 
+def _allow_no_memory_limit() -> bool:
+    """Whether the operator accepted running without a memory ceiling."""
+    return str(os.environ.get(_ALLOW_NO_MEMORY_LIMIT_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _allow_no_seccomp() -> bool:
+    """Whether the operator accepted running without syscall filtering."""
+    return str(os.environ.get(_ALLOW_NO_SECCOMP_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _warn_isolation_downgrade(mechanism: str, flag: str, cost: str) -> None:
+    """Say what was dropped, on stderr, where the strategy's error text shows it."""
+    sys.stderr.write(f"WARNING: {flag} is set and this is not Linux; {mechanism} is off. {cost}\n")
+    sys.stderr.flush()
+
+
+def _platform_isolation_failure(capability: str, mechanism: str, flag: str) -> str:
+    """Explain a Linux-only boundary to someone who is not on Linux."""
+    return (
+        f"sandbox {capability} isolation requires Linux: {mechanism} is a Linux "
+        f"kernel facility and neither macOS nor Windows exposes an equivalent a "
+        f"Python process can install. Set {flag}=1 to run without it, or run the "
+        "backend on Linux."
+    )
+
+
 def _landlock_failure(abi: int, error: int) -> str:
     """Explain a missing Landlock ABI in terms an operator can act on.
 
@@ -113,7 +151,17 @@ def _landlock_failure(abi: int, error: int) -> str:
 def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
     """Deny application, secret, procfs, and arbitrary host-file access on Linux."""
     if not sys.platform.startswith("linux"):
-        raise RuntimeError("sandbox filesystem isolation requires Linux")
+        if _allow_no_landlock():
+            _warn_isolation_downgrade(
+                "filesystem confinement",
+                _ALLOW_NO_LANDLOCK_ENV,
+                "Untrusted code can read every file this process can read, "
+                "including /app/.env.",
+            )
+            return
+        raise RuntimeError(
+            _platform_isolation_failure("filesystem", "Landlock", _ALLOW_NO_LANDLOCK_ENV)
+        )
 
     import ctypes
 
@@ -221,7 +269,18 @@ def _apply_landlock_filesystem_policy(base_dir: Path) -> None:
 def _apply_seccomp_capability_policy() -> None:
     """Deny networking, process control, execution, and cross-process IPC."""
     if not sys.platform.startswith("linux"):
-        raise RuntimeError("sandbox network isolation requires Linux")
+        if _allow_no_seccomp():
+            _warn_isolation_downgrade(
+                "seccomp syscall filtering",
+                _ALLOW_NO_SECCOMP_ENV,
+                "No kernel denial of sockets, execve, fork, ptrace or SysV IPC; "
+                "only the Python-level socket patch in this worker remains, which a "
+                "native extension can go around.",
+            )
+            return
+        raise RuntimeError(
+            _platform_isolation_failure("network", "seccomp", _ALLOW_NO_SECCOMP_ENV)
+        )
 
     import ctypes
     import platform
@@ -451,31 +510,66 @@ def _deny_network() -> None:
         pass
 
 
-def _apply_resource_limits(timeout: int, max_memory_mb: int) -> bool:
-    """Apply limits inside the exec'd worker, before third-party imports."""
+def _apply_resource_limits(timeout: int, max_memory_mb: int) -> tuple[bool, str]:
+    """Apply limits inside the exec'd worker, before third-party imports.
+
+    Each limit is attempted on its own. This used to be a single ``try`` around
+    all four ``setrlimit`` calls, which meant one kernel refusing ``RLIMIT_AS``
+    also discarded the CPU-time and file-size ceilings -- on macOS the worker
+    ran with no limits at all and the only symptom was a refusal elsewhere.
+
+    Returns ``(memory_limited, reason)``. ``reason`` explains a fail-closed
+    refusal in operator terms and never contains a host path.
+    """
     if sys.platform == "win32":
-        return False
+        return False, "Windows has no rlimits; the parent process enforces them"
     try:
         import resource
+    except ImportError:  # pragma: no cover - the module is always present
+        return False, "the resource module is unavailable"
 
-        resource.setrlimit(
-            resource.RLIMIT_CPU,
-            (max(1, timeout), max(2, timeout + 1)),
-        )
-        resource.setrlimit(
-            resource.RLIMIT_FSIZE,
-            (32 * 1024 * 1024, 32 * 1024 * 1024),
-        )
-        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-        memory_limited = False
-        if hasattr(resource, "RLIMIT_AS"):
-            memory = max(128, max_memory_mb) * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-            memory_limited = True
-        return memory_limited
-    except (ImportError, OSError, ValueError):
-        # The parent still enforces a wall-clock timeout and output cap.
-        return False
+    for name, values in (
+        ("RLIMIT_CPU", (max(1, timeout), max(2, timeout + 1))),
+        ("RLIMIT_FSIZE", (32 * 1024 * 1024, 32 * 1024 * 1024)),
+        ("RLIMIT_NOFILE", (64, 64)),
+    ):
+        limit = getattr(resource, name, None)
+        if limit is None:
+            continue
+        try:
+            resource.setrlimit(limit, values)
+        except (OSError, ValueError):
+            # Advisory only: the parent still enforces a wall clock and an
+            # output cap, and losing one ceiling must not lose the others.
+            continue
+
+    memory_limit = getattr(resource, "RLIMIT_AS", None)
+    if memory_limit is None:
+        return False, f"this platform has no RLIMIT_AS ({sys.platform})"
+    memory = max(128, max_memory_mb) * 1024 * 1024
+    try:
+        resource.setrlimit(memory_limit, (memory, memory))
+    except (OSError, ValueError) as exc:
+        return False, f"setrlimit(RLIMIT_AS) failed on {sys.platform}: {exc}"
+    return True, ""
+
+
+def _memory_limit_failure(reason: str) -> str:
+    """Explain a refusal to run uncapped, naming the flag that overrides it.
+
+    macOS keeps ``RLIMIT_AS`` in the ``resource`` module and accepts the call,
+    but the kernel does not honour it for ``mmap`` allocations -- which is where
+    numpy and pandas get their memory -- and there is no substitute ceiling.
+    Failing closed is right; failing closed with no remedy is not.
+    """
+    return (
+        "strategy sandbox memory limit could not be applied "
+        f"({reason or 'unknown reason'}). Discovery executes untrusted "
+        "initialize() code, so it is refused rather than run without a ceiling. "
+        f"Set {_ALLOW_NO_MEMORY_LIMIT_ENV}=1 to accept a sandbox bounded by wall "
+        "clock and output size only -- appropriate on a machine you control, "
+        "never on a shared one."
+    )
 
 
 def _format_worker_error(exc: Exception, *, memory_limited: bool) -> str:
@@ -916,12 +1010,15 @@ def _execute(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    # Popen already supplies a clean environment. Clear it again before any
-    # third-party import so a future caller cannot accidentally weaken that
-    # contract by changing only the parent-side launcher.
-    os.environ.clear()
-    os.environ.update({
+def _worker_environment() -> dict[str, str]:
+    """The worker's complete environment: a fixed allowlist plus opt-outs.
+
+    Two keys survive the reset, because both are deliberate operator decisions
+    read *after* it: the Landlock opt-out (filesystem confinement) and the
+    memory-limit opt-out (address-space ceiling). Dropping either here would
+    silently re-enable fail-closed and make the opt-out unusable.
+    """
+    return {
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "UTC",
@@ -930,7 +1027,24 @@ def main() -> int:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
-    })
+        _ALLOW_NO_LANDLOCK_ENV: os.environ.get(_ALLOW_NO_LANDLOCK_ENV, ""),
+        _ALLOW_NO_MEMORY_LIMIT_ENV: os.environ.get(_ALLOW_NO_MEMORY_LIMIT_ENV, ""),
+        _ALLOW_NO_SECCOMP_ENV: os.environ.get(_ALLOW_NO_SECCOMP_ENV, ""),
+    }
+
+
+def _reset_worker_environment() -> None:
+    """Replace the inherited environment with the worker's minimal allowlist."""
+    environment = _worker_environment()
+    os.environ.clear()
+    os.environ.update(environment)
+
+
+def main() -> int:
+    # Popen already supplies a clean environment. Clear it again before any
+    # third-party import so a future caller cannot accidentally weaken that
+    # contract by changing only the parent-side launcher.
+    _reset_worker_environment()
     # Keep a private protocol descriptor, then detach untrusted native writes
     # from the parent pipes. Python-level stdout/stderr are also suppressed by
     # _execute, but dup2 protects against C-extension writes to fd 1 or 2.
@@ -948,7 +1062,7 @@ def main() -> int:
         if not isinstance(decoded_request, dict):
             raise TypeError("sandbox request must be an object")
         request = decoded_request
-        memory_limited = _apply_resource_limits(
+        memory_limited, memory_reason = _apply_resource_limits(
             max(1, int(request.get("timeout") or 20)),
             max(128, int(request.get("max_memory_mb") or 1024)),
         )
@@ -956,8 +1070,10 @@ def main() -> int:
             request.get("mode") == "strategy_discovery"
             and not memory_limited
             and not request.get("parent_memory_limit")
+            and not request.get("allow_no_memory_limit")
+            and not _allow_no_memory_limit()
         ):
-            raise RuntimeError("strategy sandbox memory limit could not be applied")
+            raise RuntimeError(_memory_limit_failure(memory_reason))
         response = _execute(request)
     except Exception as exc:
         response = {

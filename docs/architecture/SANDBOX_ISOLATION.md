@@ -77,6 +77,43 @@ logs a warning at startup, another every time it builds a sandbox worker with
 the flag on, and the worker repeats it on stderr so it appears in the strategy's
 error text.
 
+## When the platform is not Linux
+
+The boundary above is three separate kernel capabilities, and a platform can
+provide some, all, or none of them. Each has its own opt-out because each is a
+separate decision with a separate cost.
+
+| Capability | Mechanism | Flag | Missing on |
+| --- | --- | --- | --- |
+| Filesystem confinement | Landlock | `SAFE_EXEC_ALLOW_NO_LANDLOCK` | kernels without `CONFIG_SECURITY_LANDLOCK`, macOS, Windows |
+| Syscall filtering | seccomp-BPF (no sockets, `execve`, `fork`, `ptrace`, SysV IPC) | `SAFE_EXEC_ALLOW_NO_SECCOMP` | macOS, Windows |
+| Address-space ceiling | `setrlimit(RLIMIT_AS)` before third-party imports | `SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT` | macOS (`RLIMIT_AS` exists but is not honoured for `mmap`, which is how numpy allocates); Windows uses a parent Job object instead |
+
+Without the flags the workers fail closed, which is the intended default: a
+sandbox that silently degrades is worse than no sandbox, because operators stop
+looking. With them set, the sandbox on macOS is:
+
+- **still true**: a separate process, `-I` and a clean environment, restricted
+  builtins, a wall-clock timeout, an output cap, and a Python-level socket block;
+- **not true**: strategy code can read any file the backend can read (including
+  `/app/.env`), can open sockets from a native extension, and can exhaust the
+  host's memory.
+
+That combination is appropriate for a single operator running their own code on
+their own laptop, and for nothing else.
+
+Two implementation notes that matter if you touch this code:
+
+- **Every flag must reach every worker.** Discovery and the runtime callback
+  worker are separate processes with their own environment allowlists. A flag
+  that is set in `.env` but not forwarded is indistinguishable from not setting
+  it, and the symptom is a refusal, not a warning. Both channels are pinned by
+  `tests/test_sandbox_platform_gates.py`.
+- **Each limit is applied independently.** The memory limit used to be set in
+  the same `try` as `RLIMIT_CPU`, `RLIMIT_FSIZE` and `RLIMIT_NOFILE`, so a kernel
+  refusing `RLIMIT_AS` silently dropped the other three as well. A worker with
+  no CPU ceiling is worse than the bug it reported.
+
 ## Confirming which mode a running instance is in
 
 The backend states its mode once at startup:
@@ -90,6 +127,9 @@ docker compose logs backend | grep "Sandbox isolation"
 | `INFO ... landlock ABI=N + seccomp` | Full confinement. |
 | `WARNING ... seccomp only` | The flag is active; filesystem confinement is off. |
 | `ERROR ... unavailable` | No Landlock and no flag: every run will fail. |
+| `WARNING ... Sandbox memory: unenforced` | The memory flag is active: no address-space ceiling. |
+| `ERROR ... Sandbox memory: unenforced` | No memory ceiling and no flag: discovery will fail. |
+| `WARNING ... python only` | Landlock and seccomp are both absent and opted out of. |
 
 The warning and error lines also appear if the flag was set in the wrong file -
 a `WARNING` where you expected `INFO`, or an `ERROR` despite the flag, means it
@@ -100,6 +140,10 @@ never reached the process. `.env` reaches the backend because it is mounted at
 
 `tests/test_sandbox_landlock.py` pins the default (fail closed), the opt-in
 plumbing, the wording of the diagnostic, and - by simulating an ENOSYS kernel -
-both outcomes. `tests/test_safe_exec.py` and `tests/test_sandbox_numpy_file_io.py`
+both outcomes. `tests/test_sandbox_memory_limit.py` does the same for the memory ceiling,
+including the regression where one refused limit discarded the others.
+`tests/test_sandbox_platform_gates.py` covers the non-Linux path: the refusal,
+the consent, what each warning admits, and that all three flags reach both
+worker processes. `tests/test_safe_exec.py` and `tests/test_sandbox_numpy_file_io.py`
 exercise the boundary itself: file reads outside the approved roots, network
 calls and `os.exec` must all be refused.

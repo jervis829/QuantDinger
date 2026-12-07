@@ -22,12 +22,57 @@ logger = get_logger(__name__)
 # for it explicitly and gets a warning on every worker start.
 ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
 
+# The second ceiling a platform can fail to provide. Discovery runs untrusted
+# ``initialize`` code and refuses to start unless the worker's address space is
+# capped, so a kernel that cannot cap it (macOS accepts RLIMIT_AS and ignores
+# it) needs the same explicit opt-out as Landlock.
+ALLOW_NO_MEMORY_LIMIT_ENV = "SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT"
+
+# seccomp is Linux-only. macOS and Windows have no equivalent a Python process
+# can install, so the syscall filter (no sockets, no execve, no fork) is simply
+# absent there unless this flag lets the worker start anyway.
+ALLOW_NO_SECCOMP_ENV = "SAFE_EXEC_ALLOW_NO_SECCOMP"
+
 
 def allow_no_landlock() -> bool:
     """Return whether the operator opted into running without Landlock."""
     return str(os.environ.get(ALLOW_NO_LANDLOCK_ENV, "")).strip().lower() in {
         "1", "true", "yes", "on",
     }
+
+
+def allow_no_memory_limit() -> bool:
+    """Return whether the operator accepted a sandbox without a memory ceiling."""
+    return str(os.environ.get(ALLOW_NO_MEMORY_LIMIT_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def allow_no_seccomp() -> bool:
+    """Return whether the operator accepted running without syscall filtering."""
+    return str(os.environ.get(ALLOW_NO_SECCOMP_ENV, "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def seccomp_available() -> bool:
+    """Whether this platform can install a seccomp syscall filter at all."""
+    return sys.platform.startswith("linux")
+
+
+def memory_limit_mode() -> str:
+    """How a sandbox worker's memory is capped on this platform.
+
+    ``rlimit-as``  - the worker caps itself before importing third-party code.
+    ``parent-job`` - Windows: the parent process owns a Job object.
+    ``unenforced`` - neither. Strategy discovery fails closed here unless
+                     ``SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT`` is set.
+    """
+    if sys.platform == "win32":
+        return "parent-job"
+    if sys.platform.startswith("linux"):
+        return "rlimit-as"
+    return "unenforced"
 
 
 def landlock_abi() -> Optional[int]:
@@ -65,9 +110,14 @@ def sandbox_isolation_status() -> Dict[str, Any]:
         "landlock_abi": abi,
         "filesystem_confinement": confined,
         "allow_no_landlock": allowed,
+        "memory_limit": memory_limit_mode(),
+        "allow_no_memory_limit": allow_no_memory_limit(),
+        "seccomp": seccomp_available(),
+        "allow_no_seccomp": allow_no_seccomp(),
         "mode": (
             "landlock+seccomp" if confined
-            else "seccomp-only" if allowed
+            else "seccomp-only" if allowed and seccomp_available()
+            else "python-only" if allowed
             else "unavailable"
         ),
     }
@@ -101,6 +151,8 @@ def _sandbox_worker_env() -> Dict[str, str]:
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         ALLOW_NO_LANDLOCK_ENV: "1" if allowed else "0",
+        ALLOW_NO_MEMORY_LIMIT_ENV: "1" if allow_no_memory_limit() else "0",
+        ALLOW_NO_SECCOMP_ENV: "1" if allow_no_seccomp() else "0",
     }
 
 
@@ -1012,7 +1064,8 @@ def safe_discover_strategy_isolated(
             "code": str(code or ""),
             "timeout": float(timeout),
             "max_memory_mb": int(max_memory_mb),
-            "parent_memory_limit": sys.platform == "win32",
+            "parent_memory_limit": memory_limit_mode() == "parent-job",
+            "allow_no_memory_limit": allow_no_memory_limit(),
         }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
         return {

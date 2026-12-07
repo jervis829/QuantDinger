@@ -12,6 +12,16 @@ from typing import Any, Mapping
 
 _MAX_REQUEST_BYTES = 512 * 1024 * 1024
 
+# Must match app.utils.safe_exec.ALLOW_NO_LANDLOCK_ENV. This module runs with
+# ``python -I`` and installs the ``app`` namespace only inside main(), so it
+# cannot import the constant at module load.
+_ALLOW_NO_LANDLOCK_ENV = "SAFE_EXEC_ALLOW_NO_LANDLOCK"
+# Must match app.utils.safe_exec: the runtime worker applies the same OS
+# isolation as the discovery worker, so it needs the same opt-outs to survive
+# its own environment reset.
+_ALLOW_NO_MEMORY_LIMIT_ENV = "SAFE_EXEC_ALLOW_NO_MEMORY_LIMIT"
+_ALLOW_NO_SECCOMP_ENV = "SAFE_EXEC_ALLOW_NO_SECCOMP"
+
 
 class _NullWriter:
     def write(self, value: str) -> int:
@@ -203,7 +213,16 @@ def _handle_live_request(session, resolver: _UniverseResolver, request: dict[str
     return _context_result(session, value)
 
 
-def main() -> int:
+def _reset_worker_environment() -> None:
+    """Replace the inherited environment, keeping the isolation opt-outs.
+
+    ``_apply_os_isolation`` runs after this reset and reads these keys
+    (Landlock, memory ceiling, seccomp filter), so they have to survive;
+    everything else is dropped.
+    """
+    allow_no_landlock = os.environ.get(_ALLOW_NO_LANDLOCK_ENV, "")
+    allow_no_memory_limit = os.environ.get(_ALLOW_NO_MEMORY_LIMIT_ENV, "")
+    allow_no_seccomp = os.environ.get(_ALLOW_NO_SECCOMP_ENV, "")
     os.environ.clear()
     os.environ.update({
         "LANG": "C.UTF-8",
@@ -214,7 +233,14 @@ def main() -> int:
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
+        _ALLOW_NO_LANDLOCK_ENV: allow_no_landlock,
+        _ALLOW_NO_MEMORY_LIMIT_ENV: allow_no_memory_limit,
+        _ALLOW_NO_SECCOMP_ENV: allow_no_seccomp,
     })
+
+
+def main() -> int:
+    _reset_worker_environment()
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
     request_stream = sys.stdin.buffer
     sys.stdout = _NullWriter()
