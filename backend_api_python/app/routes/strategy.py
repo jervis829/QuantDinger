@@ -176,6 +176,24 @@ def _attach_runtime_health(rows, *, user_id: int | None = None, client_timezone:
     return items
 
 
+def _annotate_strategy_row(row: dict) -> dict:
+    row = dict(row or {})
+    mode = str(row.get("execution_mode") or "signal").strip().lower()
+    row["is_simulated"] = mode == "signal"
+    row["is_live"] = mode == "live"
+    row["execution_mode_label"] = "模拟盘" if mode == "signal" else ("实盘" if mode == "live" else mode)
+    tc = row.get("trading_config") or {}
+    if isinstance(tc, str):
+        try:
+            import json as _json
+            tc = _json.loads(tc)
+        except Exception:
+            tc = {}
+    note = (tc or {}).get("strategy_note") or (tc or {}).get("description") or row.get("description") or ""
+    row["strategy_note"] = note
+    return row
+
+
 @strategy_blp.route("/strategies", methods=["GET"])
 @login_required
 @tenant_required()
@@ -187,7 +205,7 @@ def list_strategies():
         user_id=user_id,
         client_timezone=request.headers.get("X-App-Timezone", ""),
     )
-    return _ok([redact_strategy_row(row) for row in enriched])
+    return _ok([_annotate_strategy_row(redact_strategy_row(row)) for row in enriched])
 
 
 @strategy_blp.route("/strategies/<int:strategy_id>", methods=["GET"])
@@ -197,11 +215,11 @@ def get_strategy(strategy_id: int):
     row = _strategy(strategy_id)
     if not row:
         return _error("strategyV2.strategyNotFound", 404)
-    return _ok(redact_strategy_row(_attach_runtime_health(
+    return _ok(_annotate_strategy_row(redact_strategy_row(_attach_runtime_health(
         [row],
         user_id=int(g.user_id),
         client_timezone=request.headers.get("X-App-Timezone", ""),
-    )[0]))
+    )[0])))
 
 
 @strategy_blp.route("/strategies", methods=["POST"])
