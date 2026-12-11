@@ -692,6 +692,7 @@ _ORDER_API_OPTION_NAMES = {
     "take_profit_pct",
     "take_profit_price",
     "exit_fraction",
+    "side",
     "stop_loss_exit_fraction",
     "take_profit_exit_fraction",
     "trailing_exit_fraction",
@@ -1083,7 +1084,8 @@ def _validate_order_call(
         raise StrategyV2ContractError(
             f"strategyV2.apiCallInvalid:{call_name}:unsupportedArgument:{unsupported[0]}"
         )
-    if len(node.args) > 2:
+    max_args = 3 if call_name == "order_limit" else 2
+    if len(node.args) > max_args:
         raise StrategyV2ContractError(
             f"strategyV2.apiCallInvalid:{call_name}:expectedSymbolAndValue"
         )
