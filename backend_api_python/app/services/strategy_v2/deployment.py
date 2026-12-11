@@ -29,6 +29,8 @@ from .contract import PLATFORM_MAX_LEVERAGE, StrategyV2ContractError, inspect_st
 class StrategyV2DeploymentService:
     def save(self, *, user_id: int, payload: dict[str, Any], strategy_id: int | None = None) -> int:
         requested_execution_mode = str(payload.get("executionMode") or "signal").strip().lower()
+        if requested_execution_mode in {"paper", "simulated", "simulate", "dry_run", "dry-run"}:
+            requested_execution_mode = "signal" 
         if requested_execution_mode == "live" and not is_live_trading_enabled():
             raise StrategyV2ContractError("strategyV2.liveTradingDisabled")
         source_id = int(payload.get("sourceId") or 0)
@@ -76,6 +78,7 @@ class StrategyV2DeploymentService:
             raise StrategyV2ContractError("strategyV2.invalidEquityRiskLimit")
 
         execution_mode = requested_execution_mode
+        # canonical modes: signal=模拟盘/信号推送(虚拟账本), live=实盘; paper alias -> signal
         if execution_mode not in {"signal", "live"}:
             raise StrategyV2ContractError("strategyV2.invalidExecutionMode")
         credential_id = int(payload.get("credentialId") or 0)
