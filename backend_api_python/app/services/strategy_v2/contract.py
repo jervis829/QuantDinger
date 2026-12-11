@@ -669,6 +669,7 @@ _DATAFRAME_API_NAMES = {
 
 _ORDER_API_ARGUMENTS = {
     "order": ("symbol", "amount"),
+    "order_limit": ("symbol", "amount"),
     "order_value": ("symbol", "value"),
     "order_target": ("symbol", "amount"),
     "order_target_value": ("symbol", "value"),
@@ -725,6 +726,7 @@ _RUNTIME_GLOBAL_CALL_NAMES = {
     "is_trade",
     "log",
     "order",
+    "order_limit",
     "order_target",
     "order_target_percent",
     "order_target_value",

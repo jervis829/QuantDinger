@@ -315,6 +315,23 @@ class StrategyRuntimeContext:
     def order(self, symbol: object, amount: object, **kwargs: Any) -> str | None:
         return self._queue(symbol, "quantity", amount, kwargs)
 
+    def order_limit(self, symbol: object, amount: object, price: object = None, **kwargs: Any) -> str | None:
+        if price is not None and "limit_price" not in kwargs:
+            kwargs["limit_price"] = price
+        kwargs.setdefault("order_type", "limit")
+        side = str(kwargs.pop("side", "") or "").strip().lower()
+        if side in {"sell", "short"}:
+            try:
+                amount = -abs(float(amount))
+            except Exception:
+                pass
+        elif side in {"buy", "long"}:
+            try:
+                amount = abs(float(amount))
+            except Exception:
+                pass
+        return self._queue(symbol, "quantity", amount, kwargs)
+
     def order_value(self, symbol: object, value: object, **kwargs: Any) -> str | None:
         return self._queue(symbol, "value", value, kwargs)
 
