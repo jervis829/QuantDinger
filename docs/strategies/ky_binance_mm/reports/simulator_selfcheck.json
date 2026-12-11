@@ -1,0 +1,74 @@
+[
+  {
+    "drift_bp_per_bar": 0.0,
+    "fill_model": "touch",
+    "annualized_return": 0.06317757016591452,
+    "max_drawdown": 0.0023828392410219653,
+    "sharpe": 9.17752253313539,
+    "trades": 37801,
+    "ending_equity": 13227.70985348924
+  },
+  {
+    "drift_bp_per_bar": 0.0,
+    "fill_model": "exponential",
+    "annualized_return": -0.00012415710867597074,
+    "max_drawdown": 0.004354225634535942,
+    "sharpe": -0.05620590842991275,
+    "trades": 6403,
+    "ending_equity": 9994.3321222515
+  },
+  {
+    "drift_bp_per_bar": 1.0,
+    "fill_model": "touch",
+    "annualized_return": 0.17127413315569173,
+    "max_drawdown": 0.0022490896049995263,
+    "sharpe": 16.382089245012466,
+    "trades": 39760,
+    "ending_equity": 20582.66157735274
+  },
+  {
+    "drift_bp_per_bar": 1.0,
+    "fill_model": "exponential",
+    "annualized_return": 0.028674559784210407,
+    "max_drawdown": 0.0014018579370409883,
+    "sharpe": 11.42578741836733,
+    "trades": 6732,
+    "ending_equity": 11377.910745838273
+  },
+  {
+    "drift_bp_per_bar": 3.0,
+    "fill_model": "touch",
+    "annualized_return": 1.0407121663719425,
+    "max_drawdown": 0.002338454053988459,
+    "sharpe": 35.81925566266976,
+    "trades": 42735,
+    "ending_equity": 259712.7030834838
+  },
+  {
+    "drift_bp_per_bar": 3.0,
+    "fill_model": "exponential",
+    "annualized_return": 0.1465580633959287,
+    "max_drawdown": 0.0007375435398720753,
+    "sharpe": 33.11701481463446,
+    "trades": 7254,
+    "ending_equity": 18672.74099357215
+  },
+  {
+    "drift_bp_per_bar": 8.0,
+    "fill_model": "touch",
+    "annualized_return": 24.1830225315756,
+    "max_drawdown": 0.0014873422155966647,
+    "sharpe": 94.26148131838114,
+    "trades": 45067,
+    "ending_equity": 24980021877.505844
+  },
+  {
+    "drift_bp_per_bar": 8.0,
+    "fill_model": "exponential",
+    "annualized_return": 5.721827011723529,
+    "max_drawdown": 0.00284072617819271,
+    "sharpe": 52.600457054085346,
+    "trades": 5957,
+    "ending_equity": 60032510.30310284
+  }
+]

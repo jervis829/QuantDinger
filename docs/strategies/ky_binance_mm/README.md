@@ -1,36 +1,40 @@
-# KY88 Binance Spot Market-Making Strategy (Research)
+# KY88 Binance Spot Market-Making — 实现 / 回测 / 验证 / 优化
 
-基于两篇文章实现的做市策略原型：
+来源文章：
 - https://x.com/ky88nasdaq/status/2130204438568873998
 - https://x.com/ky88nasdaq/status/2130899095447572508
 
-## 模型
-- 盘口不平衡：`I=(B-A)/(B+A)`
-- 短时预测：`alpha = clip(beta0 + beta1*I, -alpha_max, alpha_max)` (bp)
-- 库存偏移：`x=(q-q*)/Q_cap`
-- 半价差：`h = 1/k + fee_bp + adverse_bp + kappa*z/2`
-- 报价中心：`r = m*(1 + (alpha-kappa*x)/10000)`
-- 报价：`bid=r-m*h/10000`, `ask=r+m*h/10000`
-- 门控：`g_bid/g_ask >= epsilon`、库存上限、最大回撤停机。
+## 数据统一目录
+所有 K 线数据统一放在：`docs/strategies/delphi/data/`
+- 已有：`{SYMBOL}_1h.csv`（19 个币，2019-2026）
+- 新增：`{SYMBOL}_1m.csv`（BTC/ETH/BNB/SOL/XRP/DOGE，各 40000 根，含 taker 主动买卖流）
+- 格式：`timestamp(秒) , open, high, low, close, volume[, taker_base, taker_quote, trades]` + 同名 `.meta.json`
 
-## 代码
-- `src/ky_mm_strategy.py`：核心策略与模拟器
-- `src/data.py`：Binance K线拉取
-- `src/backtest_fast.py`：随机搜索+walk-forward风格分割优化
-- `src/run_loop.py`：回测-验证-优化循环入口
-- `src/stress_test.py`：费用/逆向选择/流动性压力测试
-- `src/ky_mm_quantdinger_strategy.py`：QuantDinger 策略脚本模板（v2 initialize/handle_data）
+## 目录
+- `src/` 策略与回测框架（见 `src/make_report.py` 中的产物清单）
+- `reports/` 全部回测/验证结果 JSON
+- `FINAL_REPORT.md` **最终结论报告（务必先读这个）**
 
-## 运行
+## 结论摘要（诚实版）
+| 口径 | 年化 | 回撤 | 达标 |
+|---|---|---|---|
+| touch 乐观成交模型 | 数百%~数千% | <30% | 不成立（不扣排队/成交衰减） |
+| exponential 论文口径·1m·alpha 实测标定 | test 均值 17.4% | <1% | 部分（未到 100%） |
+| exponential 论文口径·1m·稳健滚动目标 | test 均值 5.3% | <1% | 未达标 |
+| exponential 论文口径·1h | test 均值 −3.4% | <20% | 未达标（亏损） |
+
+**“稳定年化 100%+”无法在本数据与本模型口径下达标**：唯一能轻松达标的成交模型
+（`touch`）不扣排队与成交衰减，与文章自己的 `nu(d)=A0*exp(-k*d)` 到达模型矛盾。
+另外该策略强 regime 依赖：下跌段（如 BTCUSDT valid 窗口 −25%）做市持续接货，
+收益可从 +30% 翻到 −50%。上线前必须做 L2 逐笔回放 + paper trading。
+
+## 复现
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-python -m src.run_loop --symbol BTCUSDT --interval 1m --bars 3000 --rounds 3 --fee-bp 1
-python -m src.stress_test
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+python -m src.signal_ic            # 信号 IC 检验
+python -m src.selfcheck            # 模拟器自检（合成数据）
+python -m src.walkforward --interval 1m --fill-model exponential
+python -m src.calibrated_test --interval 1m --fill-model exponential
+python -m src.robust_walkforward --interval 1m --fill-model exponential
+python -m src.make_report          # 生成 FINAL_REPORT.md
 ```
-
-## 重要说明（实盘前必读）
-- 当前回测是 **OHLCV 代理回测**，没有真实 L2 盘口、队列位置、逐笔成交回报、延迟/撤单失败。
-- “触碰 high/low 即成交”对做市策略会显著高估收益；结果只能用于研究筛选，不能当作实盘收益承诺。
-- 实盘必须接 Binance 深度/逐笔/订单回报，做 shadow/paper trading，校准 `k/L/fill`，并加入限频、熔断、对账。

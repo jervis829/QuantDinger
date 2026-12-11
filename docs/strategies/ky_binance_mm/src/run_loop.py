@@ -2,7 +2,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from .data import load_or_fetch_csv
+from .data import DATA_DIR, data_path, load_or_fetch_csv
 from .ky_mm_strategy import MMConfig
 from .backtest_fast import optimize_loop, save_report
 
@@ -17,8 +17,8 @@ def main():
     p.add_argument('--out', default='reports/optimization_report.json')
     args = p.parse_args()
 
-    data_path = Path('data') / f'{args.symbol}_{args.interval}_{args.bars}.csv'
-    df = load_or_fetch_csv(data_path, symbol=args.symbol, interval=args.interval, max_bars=args.bars)
+    path = data_path(args.symbol, args.interval)
+    df = load_or_fetch_csv(path, symbol=args.symbol, interval=args.interval, max_bars=args.bars)
     if df.empty or len(df) < 500:
         raise SystemExit(f'Not enough data: {len(df)}')
 
@@ -31,6 +31,7 @@ def main():
         return {k: m[k] for k in ['annualized_return','max_drawdown','sharpe','trades','ending_equity','win_rate_sells']}
     print(json.dumps({
         'symbol': args.symbol, 'interval': args.interval, 'bars': len(df),
+        'data_file': str(path), 'data_dir': str(DATA_DIR),
         'report': str(out),
         'last_test': pick(last['test']),
         'last_stress': pick(last['stress_test']),
