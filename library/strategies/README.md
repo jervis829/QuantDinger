@@ -224,6 +224,7 @@ The returns and drawdowns below are historical acceptance results. They show tha
 | 203 | Tradingview Alerts To Mt4 Mt5 Forex Indices Commodities | [203_quantdinger_tradingview_alerts_to_mt4_mt5_forex_indices_commoditie.py](./203_quantdinger_tradingview_alerts_to_mt4_mt5_forex_indices_commoditie.py) | 1h | Passed | -28.29% | -34.01% | 129 |
 | 204 | SL1 Pips after TP1 (MA) | [204_quantdinger_sl1_pips_after_tp1_ma.py](./204_quantdinger_sl1_pips_after_tp1_ma.py) | 1h | Passed | -19.22% | -35.70% | 52 |
 | 205 | Y-Profit Maximizer Strategy with Exit Points | [205_quantdinger_y_profit_maximizer_strategy_with_exit_points.py](./205_quantdinger_y_profit_maximizer_strategy_with_exit_points.py) | 1h | Passed | -2.21% | -13.24% | 66 |
+| 206 | Three-Line Dingqiankun (A-share) | [206_quantdinger_three_line_a_share.py](./206_quantdinger_three_line_a_share.py) | 1d | Passed | 7.53% | -30.30% | 50 |
 
 ## Contributing
 
