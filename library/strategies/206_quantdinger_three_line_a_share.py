@@ -1,11 +1,13 @@
 """
 Three-Line Dingqiankun — A-share daily trend (long only)
 
-三线定乾坤：以 25 日价格均线为主线，配合 5/60 日量能均线确认，趋势跟踪、只做多。
+三线定乾坤：以价格均线为主线，配合 5/60 日量能均线确认，趋势跟踪、只做多。
+Default config is the tuned variant (ma_len=40, volume confirmation off) — the
+parameter sweep showed the volume filter hurts and a slower MA is more robust.
 Four run modes via parameters:
-  - literal  : use_slope_filter=0, stop_pct=0.0, use_volume=1, entry_mode=0
-  - hardened : use_slope_filter=1, stop_pct=0.08, use_volume=1, entry_mode=0
-  - ma_only  : use_slope_filter=0, stop_pct=0.0, use_volume=0, entry_mode=0 (baseline)
+  - tuned    : use_slope_filter=0, stop_pct=0.0, use_volume=0, ma_len=40 (DEFAULT)
+  - literal  : use_slope_filter=0, stop_pct=0.0, use_volume=1, ma_len=25
+  - hardened : use_slope_filter=1, stop_pct=0.08, use_volume=1, ma_len=25
   - random   : entry_mode=1 (null control — random entry timing, same exits)
 
 Indicators: MA(ma_len) price line, VMA5 / VMA60 volume lines.
@@ -14,7 +16,7 @@ Defaults to 贵州茅台 600519.SH on the CNStock daily feed.
 """
 
 # @param target_pct float 0.95 range=0.05:1:0.05
-# @param ma_len int 25 range=5:120:1
+# @param ma_len int 40 range=5:120:1
 # @param below_days int 5 range=0:30:1
 # @param vol_mult_lo float 1.5 range=1.0:4.0:0.1
 # @param vol_mult_hi float 2.5 range=1.0:6.0:0.1
@@ -25,7 +27,7 @@ Defaults to 贵州茅台 600519.SH on the CNStock daily feed.
 # @param exit_buffer float 0.0 range=0.0:0.10:0.005
 # @param stop_pct float 0.0 range=0.0:0.50:0.01
 # @param use_slope_filter int 0 range=0:1:1
-# @param use_volume int 1 range=0:1:1
+# @param use_volume int 0 range=0:1:1
 # @param entry_mode int 0 range=0:1:1
 # @param random_prob float 0.02 range=0.0:0.5:0.001
 
@@ -97,7 +99,7 @@ def _vma_converged_recently(vols, window, near_pct):
 def handle_data(context, data):
     p = context.params
     target_pct = float(p.get("target_pct", 0.95))
-    ma_len = int(p.get("ma_len", 25))
+    ma_len = int(p.get("ma_len", 40))
     below_days = int(p.get("below_days", 5))
     vol_mult_lo = float(p.get("vol_mult_lo", 1.5))
     vol_mult_hi = float(p.get("vol_mult_hi", 2.5))
@@ -108,7 +110,7 @@ def handle_data(context, data):
     exit_buffer = float(p.get("exit_buffer", 0.0))
     stop_pct = float(p.get("stop_pct", 0.0))
     use_slope = int(p.get("use_slope_filter", 0)) == 1
-    use_volume = int(p.get("use_volume", 1)) == 1
+    use_volume = int(p.get("use_volume", 0)) == 1
     entry_mode = int(p.get("entry_mode", 0))
     random_prob = float(p.get("random_prob", 0.02))
 
